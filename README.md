@@ -1,8 +1,6 @@
 # OpenSonar
 
-Pure native Linux audio mixer, 10-band parametric EQ, 7.1 virtual surround spatializer, Smart Volume, ChatMix dial, and ClearCast-style microphone DSP engine (**0 Electron, 0 Browser/WebView, 0 local HTTP/WebSocket server**, and completely independent of SteelSeries GG).
-
-Built from static DSP specifications analyzed with [`morluto/rea`](https://github.com/morluto/rea).
+Open-source Linux clone of **SteelSeries GG Sonar**, built from static reverse engineering with [`morluto/rea`](https://github.com/morluto/rea). Brings Sonar's spatial audio mixer, 10-band parametric EQ, 7.1 surround, Smart Volume, ChatMix dial, 418 presets, and ClearCast-style mic DSP natively to Linux.
 
 ## Highlights
 - **Clean Sidebar Desktop UI (Pure Native Tkinter)**: Minimalist sidebar navigation (`Mixer & Apps`, `Gaming`, `Chat`, `Media`, `Aux`, `Microphone`, `Settings`), quick preset chips, simple Tone + Smart Volume controls, and smooth page scrolling (`Ctrl+Scroll` tunes faders/Q-factor without hijacking page scroll).

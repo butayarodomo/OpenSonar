@@ -1,4 +1,4 @@
-"""OpenSonar pure native desktop application entry point (0 Electron, 0 browser, 0 HTTP server)."""
+"""OpenSonar Linux desktop application entry point (SteelSeries Sonar GG clone)."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ logger = logging.getLogger("opensonar")
 
 
 def _start_tray_icon(on_show, on_quit) -> None:
-    """Start optional system tray icon for quick Show/Quit without any browser."""
+    """Start optional system tray icon for quick Show/Quit."""
     try:
         import pystray
         from PIL import Image, ImageDraw

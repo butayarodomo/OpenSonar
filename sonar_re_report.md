@@ -69,7 +69,7 @@ Diekstrak via `rea inspect-managed-members` dan `rea inspect-sqlite-database` pa
 
 | Lapisan | Implementasi Linux (`.deb`) |
 | --- | --- |
-| **Core Runtime & State** | Pure Native in-process Python 3.10+ + SQLite state (**0 Electron, 0 Browser, 0 HTTP/WebSocket server**, tanpa ketergantungan SteelSeries/Windows) |
+| **Core Runtime & State** | Native Linux Python 3.10+ + SQLite state (klon clean-room SteelSeries GG Sonar) |
 | **Real-Time DSP Engine** | NumPy (+ SciPy / pure-NumPy DF2T fallback): 10 RBJ biquad filters, STFT spectral noise suppression, envelope follower compressor/gate, binaural ITD/ILD 7.1 spatializer + Schroeder reverb via PortAudio (`sounddevice`) |
 | **OS Audio Routing & Virtual Devices** | Native `pactl` / PipeWire (`pw-cli`): membuat virtual sink (`OpenSonar_Game`, `OpenSonar_Chat`, `OpenSonar_Media`, `OpenSonar_Aux`) & virtual mic (`OpenSonar_Mic`), memindahkan stream aplikasi Drag & Drop (`move-sink-input`), serta ekspor `pipewire` filter-chain |
 | **Desktop UI** | Pure Native Tkinter sidebar dark-mode UI (`opensonar/ui_tk`: navigasi sidebar, Quick Presets & Quick Tone, custom Canvas EQ 10-band, radar 7.1, fader vertikal, Drag & Drop App Routing Board, modal 418 preset, A/B mic studio) |

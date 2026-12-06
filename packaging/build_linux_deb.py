@@ -163,12 +163,11 @@ def build_deb(version: str = "2.0.0") -> Path:
         f"Maintainer: OpenSonar Contributors <opensonar@localhost>\n"
         f"Depends: python3 (>= 3.10), python3-tk, python3-numpy, pulseaudio-utils | pipewire-pulse\n"
         f"Recommends: python3-scipy, python3-sounddevice, libportaudio2, pipewire\n"
-        f"Description: Pure native Sonar spatial audio mixer and 10-band parametric DSP\n"
-        f" Standalone pure native Tkinter desktop audio mixer and DSP suite (without\n"
-        f" Electron, browser, or local web servers) providing Classic/Streamer multi-channel\n"
-        f" mixer, ChatMix dial, 10-band parametric EQ, 7.1 virtual surround spatializer,\n"
-        f" Smart Volume, ClearCast-style mic noise suppression, and native PipeWire/\n"
-        f" PulseAudio virtual devices (OpenSonar_Game/Chat/Media/Aux/Mic).\n"
+        f"Description: Linux clone of SteelSeries GG Sonar audio mixer & 10-band EQ\n"
+        f" Clean-room open-source Linux clone of SteelSeries GG Sonar providing\n"
+        f" Classic/Streamer multi-channel mixer, ChatMix dial, 10-band parametric EQ,\n"
+        f" 7.1 virtual surround spatializer, Smart Volume, ClearCast-style mic noise\n"
+        f" suppression, and PipeWire/PulseAudio virtual sinks (OpenSonar_Game/Chat/Media/Aux/Mic).\n"
     ).encode("utf-8")
 
     def _build_control(tf: tarfile.TarFile) -> None:

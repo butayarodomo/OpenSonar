@@ -518,7 +518,7 @@ class OpenSonarApp:
 
         tk.Label(
             fb_card,
-            text="Architecture: Pure Native Python + Tkinter Linux Desktop App (0 Browser, 0 Electron, 0 HTTP Server).",
+            text="OpenSonar v2.0.0 — Clean-room Linux clone of SteelSeries GG Sonar.",
             bg=CARD, fg=MUTED, font=FONT_SMALL, pady=8,
         ).pack(anchor="w")
 
