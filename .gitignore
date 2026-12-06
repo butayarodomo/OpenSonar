@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+*.spec
+*.db
+*.sqlite
+*.exe
+.pytest_cache/
+.venv/
