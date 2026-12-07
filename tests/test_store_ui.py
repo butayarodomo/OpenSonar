@@ -246,18 +246,72 @@ class TestStoreAndPureNativeUI(unittest.TestCase):
                     mock_move.assert_called_once_with("42", "media")
                     self.assertEqual(ui.sessions[0]["channel"], "media")
 
-                # Close event ([X] button) hides to background without stopping engine, and show_window restores it
+                # Switching tabs controls include_mic cleanly (no background mic capture on Mixer)
+                pm.sync_targets.reset_mock()
+                ui.switch_tab("mixer")
+                ui.app.processEvents()
+                self.assertTrue(any(c.kwargs.get("include_mic") is False for c in pm.sync_targets.call_args_list))
+
+                pm.sync_targets.reset_mock()
+                ui.switch_tab("chatCapture")
+                ui.app.processEvents()
+                self.assertTrue(any(c.kwargs.get("include_mic") is True for c in pm.sync_targets.call_args_list))
+
+                # Close event ([X] button) hides to background without stopping engine, pauses meter, and show_window restores it
+                pm.pause.reset_mock()
                 ev = QCloseEvent()
                 ui.root.closeEvent(ev)
                 self.assertFalse(ev.isAccepted())
                 self.assertFalse(ui.root.isVisible())
                 self.assertFalse(ui._closed)
+                pm.pause.assert_called_once()
                 ui.show_window()
                 ui.app.processEvents()
                 self.assertTrue(ui.root.isVisible())
                 self.assertFalse(ui._closed)
             finally:
                 ui.close()
+
+    def test_fallback_self_heals_links_and_scrubs_internal_devices(self):
+        self.store.set_kv("CHANNEL_PHYSICAL_DEVICES", {"chatCapture": "lordos_voice_isolation"})
+        self.store.set_kv("SELECTED_CAPTURE_DEVICE", "lordos_voice_isolation")
+        self.audio._scrub_invalid_saved_devices()
+        self.assertEqual(self.store.get_json("CHANNEL_PHYSICAL_DEVICES", {}), {})
+        self.assertEqual(self.audio.get_channel_physical_devices(), {})
+        self.assertEqual(self.store.get_kv("SELECTED_CAPTURE_DEVICE"), "")
+
+        devs = [
+            AudioDeviceInfo(id="alsa_output.iec958", name="Digital S/PDIF", data_flow="render"),
+            AudioDeviceInfo(id="bluez_output.headset", name="Baseus BA01", data_flow="render"),
+            AudioDeviceInfo(id="alsa_input.mic", name="Built-in Analog Mic", data_flow="capture", channels=1),
+        ]
+        live_links = {
+            "game": {"alsa_output.iec958"},
+            "chatRender": {"alsa_output.iec958"},
+            "media": {"alsa_output.iec958"},
+            "aux": {"alsa_output.iec958"},
+            "chatCapture": set(),
+        }
+        self.audio._bridge_active = True
+        with patch.object(self.audio.backend, "list_devices", return_value=devs), patch.object(
+            self.audio.backend, "get_virtual_channel_link_targets", return_value=live_links
+        ), patch.object(self.audio.backend, "route_virtual_channel_to_device", return_value=True) as mock_route:
+            self.assertEqual(self.audio._default_physical_device("render"), "bluez_output.headset")
+            self.assertEqual(self.audio._default_physical_device("capture"), "alsa_input.mic")
+
+            # Simulate one fallback check cycle directly
+            devices = self.audio.backend.list_devices(include_virtual=False)
+            render_ids = {d.id for d in devices if d.data_flow == "render"}
+            cap_ids = {d.id for d in devices if d.data_flow == "capture"}
+            for role in ("game", "chatRender", "media", "aux", "chatCapture"):
+                avail = cap_ids if role == "chatCapture" else render_ids
+                eff = self.audio.get_effective_channel_target(role, available_ids=avail)
+                if eff and eff in avail and live_links.get(role) != {eff}:
+                    self.audio.backend.route_virtual_channel_to_device(role, eff)
+
+            mock_route.assert_any_call("media", "bluez_output.headset")
+            mock_route.assert_any_call("game", "bluez_output.headset")
+            mock_route.assert_any_call("chatCapture", "alsa_input.mic")
 
     def test_single_instance_ipc_server_commands(self):
         sock_path = Path(self.tmp.name) / "test-open-sonar.sock"

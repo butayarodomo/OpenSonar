@@ -81,8 +81,13 @@ class PulsePeakMeter:
             lp.pa_threaded_mainloop_lock.argtypes = [ctypes.c_void_p]
             lp.pa_threaded_mainloop_unlock.argtypes = [ctypes.c_void_p]
 
+            lp.pa_proplist_new.restype = ctypes.c_void_p
+            lp.pa_proplist_sets.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+            lp.pa_proplist_free.argtypes = [ctypes.c_void_p]
             lp.pa_context_new.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
             lp.pa_context_new.restype = ctypes.c_void_p
+            lp.pa_context_new_with_proplist.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+            lp.pa_context_new_with_proplist.restype = ctypes.c_void_p
             lp.pa_context_connect.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]
             lp.pa_context_disconnect.argtypes = [ctypes.c_void_p]
             lp.pa_context_unref.argtypes = [ctypes.c_void_p]
@@ -105,7 +110,16 @@ class PulsePeakMeter:
             if not ml:
                 return False
             api = lp.pa_threaded_mainloop_get_api(ml)
-            ctx = lp.pa_context_new(api, b"OpenSonarLiveMeter")
+            pl = lp.pa_proplist_new()
+            if pl:
+                lp.pa_proplist_sets(pl, b"application.name", b"OpenSonar")
+                lp.pa_proplist_sets(pl, b"application.id", b"open-sonar")
+                lp.pa_proplist_sets(pl, b"application.icon_name", b"open-sonar-classic")
+                lp.pa_proplist_sets(pl, b"application.process.binary", b"open-sonar")
+                ctx = lp.pa_context_new_with_proplist(api, b"OpenSonar", pl)
+                lp.pa_proplist_free(pl)
+            else:
+                ctx = lp.pa_context_new(api, b"OpenSonar")
             if not ctx:
                 lp.pa_threaded_mainloop_free(ml)
                 return False
@@ -189,7 +203,12 @@ class PulsePeakMeter:
             except Exception:
                 pass
 
-    def sync_targets(self, sessions: list[dict[str, Any]], force_channels: bool = False) -> None:
+    def sync_targets(
+        self,
+        sessions: list[dict[str, Any]],
+        force_channels: bool = False,
+        include_mic: bool = False,
+    ) -> None:
         """Ensure virtual channel monitor streams and per-app sink-input monitor streams match current graph."""
         if self._closed or not self.is_ready() or not self._lp or not self._ml:
             return
@@ -199,7 +218,8 @@ class PulsePeakMeter:
         channel_devs: dict[str, bytes] = {
             role: f"{sname}.monitor".encode("utf-8") for role, sname in VIRTUAL_SINK_NAMES.items()
         }
-        channel_devs["chatCapture"] = VIRTUAL_MIC_SOURCE.encode("utf-8")
+        if include_mic:
+            channel_devs["chatCapture"] = VIRTUAL_MIC_SOURCE.encode("utf-8")
 
         wanted_sessions: dict[str, int] = {}
         for s in sessions:
@@ -210,6 +230,14 @@ class PulsePeakMeter:
         lp = self._lp
         lp.pa_threaded_mainloop_lock(self._ml)
         try:
+            if not include_mic and "chatCapture" in self._streams:
+                self._close_stream_locked("chatCapture")
+                with self._lock:
+                    self._channel_peaks.pop("chatCapture", None)
+                    self._channel_ts.pop("chatCapture", None)
+            elif include_mic and "chatCapture" not in self._streams:
+                self._open_stream_locked("chatCapture", dev_name=VIRTUAL_MIC_SOURCE.encode("utf-8"))
+
             if need_channels:
                 self._last_ensure_ts = now
                 for role, dev_b in channel_devs.items():
@@ -240,6 +268,24 @@ class PulsePeakMeter:
                     self._open_stream_locked(sid, dev_name=None, monitor_idx=idx)
         finally:
             lp.pa_threaded_mainloop_unlock(self._ml)
+
+    def pause(self) -> None:
+        """Close all live monitor/capture streams when UI is hidden to background."""
+        if self._closed or not self._lp or not self._ml:
+            return
+        lp = self._lp
+        lp.pa_threaded_mainloop_lock(self._ml)
+        try:
+            for skey in list(self._streams.keys()):
+                self._close_stream_locked(skey)
+            self._last_ensure_ts = 0.0
+        finally:
+            lp.pa_threaded_mainloop_unlock(self._ml)
+        with self._lock:
+            self._channel_peaks.clear()
+            self._channel_ts.clear()
+            self._session_peaks.clear()
+            self._session_ts.clear()
 
     def has_session_stream(self, sid: str) -> bool:
         skey = f"si:{sid}"

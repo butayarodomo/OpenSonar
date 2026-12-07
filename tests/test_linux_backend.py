@@ -278,6 +278,95 @@ class TestLinuxBackend(unittest.TestCase):
             self.assertIn(["set-sink-volume", "OpenSonar_Media", "75%"], pactl_calls)
             self.assertIn(["set-sink-mute", "OpenSonar_Media", "1"], pactl_calls)
 
+    def test_loopback_denied_falls_back_to_pw_link_and_blocks_lordos_loop(self):
+        pw_objs = [
+            {
+                "id": 92,
+                "type": "PipeWire:Interface:Node",
+                "info": {"props": {"media.class": "Audio/Sink", "node.name": "bluez_output.bt", "node.description": "Headset"}},
+            },
+            {
+                "id": 38,
+                "type": "PipeWire:Interface:Node",
+                "info": {"props": {"media.class": "Audio/Source", "node.name": "lordos_voice_isolation", "node.description": "LordOS Noise Reduction"}},
+            },
+            {
+                "id": 39,
+                "type": "PipeWire:Interface:Node",
+                "info": {"props": {"media.class": "Audio/Sink", "node.name": "lordos_voice_reference", "node.description": "LordOS Ref"}},
+            },
+            {
+                "id": 64,
+                "type": "PipeWire:Interface:Node",
+                "info": {"props": {"media.class": "Audio/Source", "node.name": "alsa_input.mic", "node.description": "Analog Mic"}},
+            },
+        ]
+        tool_calls = []
+
+        def fake_pactl(args, timeout=3.0):
+            if args == ["list", "short", "sinks"]:
+                return 0, "1\tOpenSonar_Game\tPipeWire\n2\tOpenSonar_Chat\tPipeWire\n3\tOpenSonar_Media\tPipeWire\n4\tOpenSonar_Aux\tPipeWire\n92\tbluez_output.bt\tPipeWire\n39\tlordos_voice_reference\tPipeWire\n"
+            if args == ["list", "short", "sources"]:
+                return 0, "5\tOpenSonar_Mic\tPipeWire\n38\tlordos_voice_isolation\tPipeWire\n64\talsa_input.mic\tPipeWire\n"
+            if args[:2] == ["load-module", "module-loopback"]:
+                return 1, "Failure: Access denied\n"
+            if args == ["info"]:
+                return 0, "Default Sink: OpenSonar_Media\nDefault Source: OpenSonar_Mic\n"
+            return 0, ""
+
+        def fake_tool(cmd, args, timeout=3.0):
+            tool_calls.append((cmd, args))
+            if cmd == "pw-dump":
+                return 0, json.dumps(pw_objs)
+            return 0, ""
+
+        be = backend_linux.LinuxAudioBackend()
+        with patch("shutil.which", side_effect=lambda c: f"/usr/bin/{c}"), patch.object(
+            backend_linux, "_run_pactl", side_effect=fake_pactl
+        ), patch.object(backend_linux, "_run_tool", side_effect=fake_tool):
+            phys = be.list_devices(include_virtual=False)
+            phys_ids = {d.id for d in phys}
+            self.assertIn("bluez_output.bt", phys_ids)
+            self.assertIn("alsa_input.mic", phys_ids)
+            self.assertNotIn("lordos_voice_isolation", phys_ids)
+            self.assertNotIn("lordos_voice_reference", phys_ids)
+
+            self.assertFalse(be.route_virtual_channel_to_device("chatCapture", "lordos_voice_isolation"))
+
+            res = be.setup_virtual_routing(target_sink="bluez_output.bt", target_source="alsa_input.mic")
+            self.assertTrue(res["supported"])
+            self.assertEqual(res["mode"], "pipewire-native")
+            self.assertIn(("pw-link", ["OpenSonar_Game:monitor_FL", "bluez_output.bt:playback_FL"]), tool_calls)
+            self.assertIn(("pw-link", ["alsa_input.mic:capture_FL", "OpenSonar_Mic:input_FL"]), tool_calls)
+
+    def test_pw_relink_preserves_stream_monitor_links_and_inspects_targets(self):
+        pw_objs = [
+            {"id": 2064, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink", "node.name": "OpenSonar_Media"}}},
+            {"id": 63, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink", "node.name": "alsa_output.iec958"}}},
+            {"id": 92, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink", "node.name": "bluez_output.bt"}}},
+            {"id": 140, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Stream/Input/Audio", "node.name": "OpenSonar"}}},
+            {"id": 500, "type": "PipeWire:Interface:Link", "info": {"output-node-id": 2064, "input-node-id": 63}},
+            {"id": 501, "type": "PipeWire:Interface:Link", "info": {"output-node-id": 2064, "input-node-id": 140}},
+        ]
+        tool_calls = []
+
+        def fake_tool(cmd, args, timeout=3.0):
+            tool_calls.append((cmd, args))
+            if cmd == "pw-dump":
+                return 0, json.dumps(pw_objs)
+            return 0, ""
+
+        be = backend_linux.LinuxAudioBackend()
+        with patch("shutil.which", side_effect=lambda c: f"/usr/bin/{c}"), patch.object(
+            backend_linux, "_run_tool", side_effect=fake_tool
+        ):
+            live_targets = be.get_virtual_channel_link_targets()
+            self.assertEqual(live_targets["media"], {"alsa_output.iec958"})
+            be._pw_relink_ports("OpenSonar_Media", "monitor", "bluez_output.bt", "playback", clear_outbound=True)
+            self.assertIn(("pw-link", ["-d", "500"]), tool_calls)
+            self.assertNotIn(("pw-link", ["-d", "501"]), tool_calls)
+            self.assertIn(("pw-link", ["OpenSonar_Media:monitor_FL", "bluez_output.bt:playback_FL"]), tool_calls)
+
 
 if __name__ == "__main__":
     unittest.main()

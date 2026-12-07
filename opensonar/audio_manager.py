@@ -231,36 +231,79 @@ class AudioManager:
         except Exception:
             return None
 
+    @staticmethod
+    def _is_virtual_or_internal_id(dev_id: str) -> bool:
+        return str(dev_id or "").startswith(("OpenSonar_", "lordos_voice_"))
+
+    def _scrub_invalid_saved_devices(self) -> None:
+        raw = self.store.get_json("CHANNEL_PHYSICAL_DEVICES", {})
+        if isinstance(raw, dict):
+            cleaned_map = {k: v for k, v in raw.items() if v and not self._is_virtual_or_internal_id(v)}
+            if cleaned_map != raw:
+                self.store.set_kv("CHANNEL_PHYSICAL_DEVICES", cleaned_map)
+        for kv_key in ("SELECTED_OUTPUT_DEVICE", "SELECTED_CAPTURE_DEVICE"):
+            val = self.store.get_kv(kv_key, "")
+            if val and self._is_virtual_or_internal_id(val):
+                self.store.set_kv(kv_key, "")
+
     def _default_physical_device(self, flow: str) -> str | None:
+        excluded = set(self.store.get_json("EXCLUDED_DEVICES", []))
+        devs = [
+            d for d in self.backend.list_devices(include_virtual=False)
+            if d.data_flow == flow and not self._is_virtual_or_internal_id(d.id) and d.id not in excluded
+        ]
+        avail_ids = {d.id for d in devs}
         key = "SELECTED_CAPTURE_DEVICE" if flow == "capture" else "SELECTED_OUTPUT_DEVICE"
         saved = self.store.get_kv(key, "")
-        if saved:
+        if saved and not self._is_virtual_or_internal_id(saved) and (not avail_ids or saved in avail_ids):
             return saved
-        devs = self.backend.list_devices(include_virtual=False)
+
+        fb_key = "FALLBACK_DEVICES_CAPTURE" if flow == "capture" else "FALLBACK_DEVICES_RENDER"
+        for fid in self.store.get_json(fb_key, []):
+            if fid in avail_ids:
+                return fid
+
         for d in devs:
-            if d.data_flow == flow and d.is_default and not d.id.startswith("lordos_voice_"):
+            if d.is_default:
                 return d.id
-        for d in devs:
-            if d.data_flow == flow and not d.id.startswith("lordos_voice_"):
-                return d.id
-        return None
+        if flow == "render":
+            for d in devs:
+                low = d.id.lower()
+                if "bluez_output" in low or ("analog" in low and "iec958" not in low and "hdmi" not in low):
+                    return d.id
+            for d in devs:
+                low = d.id.lower()
+                if "iec958" not in low and "hdmi" not in low:
+                    return d.id
+        return devs[0].id if devs else None
 
     def get_channel_physical_devices(self) -> dict[str, str]:
         raw = self.store.get_json("CHANNEL_PHYSICAL_DEVICES", {})
-        return dict(raw) if isinstance(raw, dict) else {}
+        if not isinstance(raw, dict):
+            return {}
+        return {k: v for k, v in raw.items() if v and not self._is_virtual_or_internal_id(v)}
 
-    def get_effective_channel_target(self, role: str) -> str | None:
+    def get_effective_channel_target(self, role: str, available_ids: set[str] | None = None) -> str | None:
         custom = self.get_channel_physical_devices().get(role, "")
-        if custom:
-            return custom
+        if custom and not self._is_virtual_or_internal_id(custom):
+            if available_ids is None:
+                flow = "capture" if role == VirtualAudioDevice.CHAT_CAPTURE.value else "render"
+                live_ids = {
+                    d.id for d in self.backend.list_devices(include_virtual=False)
+                    if d.data_flow == flow and not self._is_virtual_or_internal_id(d.id)
+                }
+                if not live_ids or custom in live_ids:
+                    return custom
+            elif custom in available_ids:
+                return custom
         flow = "capture" if role == VirtualAudioDevice.CHAT_CAPTURE.value else "render"
         return self._default_physical_device(flow)
 
     def set_channel_target_device(self, role: str, device_id: str) -> dict[str, Any]:
-        """Set or clear ('' = follow Master) physical output/input device for an individual virtual channel."""
+        """Set or clear physical output/input device for an individual virtual channel."""
         mapping = self.get_channel_physical_devices()
         clean_id = str(device_id or "").strip()
-        if clean_id:
+        if clean_id and not self._is_virtual_or_internal_id(clean_id):
             mapping[role] = clean_id
         else:
             mapping.pop(role, None)
@@ -291,6 +334,7 @@ class AudioManager:
         """Create Linux PipeWire / PulseAudio virtual sinks & mic and activate OS volume sync."""
         self.stop_virtual_bridge()
         self._bridge_error = ""
+        self._scrub_invalid_saved_devices()
         target_out = self._default_physical_device("render")
         target_in = self._default_physical_device("capture")
         channel_targets = self.get_channel_physical_devices()
@@ -554,38 +598,28 @@ class AudioManager:
             if not self.store.get_bool("IS_FALLBACK_ENABLED", True):
                 continue
             try:
+                self._scrub_invalid_saved_devices()
                 devices = self.backend.list_devices(include_virtual=False)
                 excluded = set(self.store.get_json("EXCLUDED_DEVICES", []))
 
-                render_ids = {d.id for d in devices if d.data_flow == "render" and d.id not in excluded}
-                cur_out = self.store.get_kv("SELECTED_OUTPUT_DEVICE", "")
-                if cur_out and cur_out not in render_ids:
-                    fb_list = self.store.get_json("FALLBACK_DEVICES_RENDER", [])
-                    chosen = next((fid for fid in fb_list if fid in render_ids), None)
-                    if not chosen and render_ids:
-                        chosen = next((d.id for d in devices if d.data_flow == "render" and d.id in render_ids), "")
-                    if chosen:
-                        self.store.set_kv("SELECTED_OUTPUT_DEVICE", chosen)
+                render_ids = {
+                    d.id for d in devices
+                    if d.data_flow == "render" and d.id not in excluded and not self._is_virtual_or_internal_id(d.id)
+                }
+                cap_ids = {
+                    d.id for d in devices
+                    if d.data_flow == "capture" and d.id not in excluded and not self._is_virtual_or_internal_id(d.id)
+                }
 
-                cap_ids = {d.id for d in devices if d.data_flow == "capture" and d.id not in excluded}
-                cur_in = self.store.get_kv("SELECTED_CAPTURE_DEVICE", "")
-                if cur_in and cur_in not in cap_ids:
-                    fb_list = self.store.get_json("FALLBACK_DEVICES_CAPTURE", [])
-                    chosen = next((fid for fid in fb_list if fid in cap_ids), None)
-                    if not chosen and cap_ids:
-                        chosen = next((d.id for d in devices if d.data_flow == "capture" and d.id in cap_ids), "")
-                    if chosen:
-                        self.store.set_kv("SELECTED_CAPTURE_DEVICE", chosen)
-
-                custom_map = self.get_channel_physical_devices()
-                for rk, dev_id in list(custom_map.items()):
-                    valid_ids = cap_ids if rk == VirtualAudioDevice.CHAT_CAPTURE.value else render_ids
-                    if dev_id and dev_id not in valid_ids:
-                        custom_map.pop(rk, None)
-                        self.store.set_kv("CHANNEL_PHYSICAL_DEVICES", custom_map)
-                        eff = self.get_effective_channel_target(rk)
-                        if eff:
-                            self.backend.route_virtual_channel_to_device(rk, eff)
+                if self._bridge_active:
+                    live_links = self.backend.get_virtual_channel_link_targets()
+                    for role in ALL_ROLES:
+                        avail = cap_ids if role == VirtualAudioDevice.CHAT_CAPTURE else render_ids
+                        if not avail:
+                            continue
+                        eff = self.get_effective_channel_target(role.value, available_ids=avail)
+                        if eff and eff in avail and live_links.get(role.value) != {eff}:
+                            self.backend.route_virtual_channel_to_device(role.value, eff)
             except Exception as exc:
                 logger.debug("Fallback poll error: %s", exc)
 

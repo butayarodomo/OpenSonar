@@ -157,7 +157,7 @@ class LinuxAudioBackend:
                     continue
                 name = str(props.get("node.name", "") or obj.get("id", ""))
                 desc = str(props.get("node.description") or name)
-                is_virt = name.startswith("OpenSonar_") or "null" in str(props.get("factory.name", ""))
+                is_virt = name.startswith(("OpenSonar_", "lordos_voice_")) or "null" in str(props.get("factory.name", ""))
                 if not include_virtual and is_virt:
                     continue
                 flow = "render" if mclass == "Audio/Sink" else "capture"
@@ -189,7 +189,7 @@ class LinuxAudioBackend:
                 for s in sinks:
                     name = str(s.get("name", ""))
                     desc = str(s.get("description") or name)
-                    is_virt = name.startswith("OpenSonar_") or "null-sink" in str(s.get("driver", ""))
+                    is_virt = name.startswith(("OpenSonar_", "lordos_voice_")) or "null-sink" in str(s.get("driver", ""))
                     if not include_virtual and is_virt:
                         continue
                     spec = s.get("sample_spec") or {}
@@ -207,7 +207,7 @@ class LinuxAudioBackend:
             else:
                 for s in self._parse_short("sinks"):
                     name = s["name"]
-                    is_virt = name.startswith("OpenSonar_") or "null" in s.get("driver", "")
+                    is_virt = name.startswith(("OpenSonar_", "lordos_voice_")) or "null" in s.get("driver", "")
                     if not include_virtual and is_virt:
                         continue
                     devices.append(
@@ -227,7 +227,7 @@ class LinuxAudioBackend:
                     if name.endswith(".monitor"):
                         continue
                     desc = str(src.get("description") or name)
-                    is_virt = name.startswith("OpenSonar_")
+                    is_virt = name.startswith(("OpenSonar_", "lordos_voice_"))
                     if not include_virtual and is_virt:
                         continue
                     spec = src.get("sample_spec") or {}
@@ -247,7 +247,7 @@ class LinuxAudioBackend:
                     name = src["name"]
                     if name.endswith(".monitor"):
                         continue
-                    is_virt = name.startswith("OpenSonar_")
+                    is_virt = name.startswith(("OpenSonar_", "lordos_voice_"))
                     if not include_virtual and is_virt:
                         continue
                     devices.append(
@@ -287,13 +287,20 @@ class LinuxAudioBackend:
 
     def _resolve_default_physical_sink(self) -> str | None:
         devs = self.list_devices(include_virtual=False)
-        for d in devs:
-            if d.data_flow == "render" and d.is_default and not d.id.startswith("lordos_voice_"):
+        renders = [d for d in devs if d.data_flow == "render" and not d.id.startswith(("OpenSonar_", "lordos_voice_"))]
+        for d in renders:
+            if d.is_default:
                 return d.id
-        for d in devs:
-            if d.data_flow == "render" and not d.id.startswith("lordos_voice_"):
+        # If OS default is a virtual sink, prefer headset/analog speakers over digital S/PDIF or HDMI
+        for d in renders:
+            low = d.id.lower()
+            if "bluez_output" in low or ("analog" in low and "iec958" not in low and "hdmi" not in low):
                 return d.id
-        return None
+        for d in renders:
+            low = d.id.lower()
+            if "iec958" not in low and "hdmi" not in low:
+                return d.id
+        return renders[0].id if renders else None
 
     def setup_virtual_routing(
         self,
@@ -344,6 +351,9 @@ class LinuxAudioBackend:
                     mid = int(out_lb.strip())
                     self._module_ids.append(mid)
                     self._role_loopback_modules.setdefault(role.value, []).append(mid)
+                else:
+                    pactl_denied = True
+                    break
 
         if not pactl_denied and VIRTUAL_MIC_SOURCE not in existing_names:
             rc, out = _run_pactl([
@@ -390,22 +400,36 @@ class LinuxAudioBackend:
         nodes_by_id = {int(o["id"]): o for o in objs if o.get("type") == "PipeWire:Interface:Node"}
         src_nid = self._pw_node_id_by_name(objs, src_node_name)
         dst_nid = self._pw_node_id_by_name(objs, dst_node_name)
+
+        already_linked = False
+        removed_conflict = False
         for obj in objs:
             if obj.get("type") != "PipeWire:Interface:Link":
                 continue
             li = obj.get("info") or {}
             onid = int(li.get("output-node-id") or -1)
             inid = int(li.get("input-node-id") or -1)
-            if clear_outbound and src_nid is not None and onid == src_nid:
-                tgt_name = str(((nodes_by_id.get(inid, {}).get("info") or {}).get("props") or {}).get("node.name", ""))
-                if inid != dst_nid and tgt_name:
+            if src_nid is not None and dst_nid is not None and onid == src_nid and inid == dst_nid:
+                already_linked = True
+            elif clear_outbound and src_nid is not None and onid == src_nid and inid != dst_nid:
+                tgt_props = (nodes_by_id.get(inid, {}).get("info") or {}).get("props") or {}
+                tgt_class = str(tgt_props.get("media.class", ""))
+                tgt_name = str(tgt_props.get("node.name", ""))
+                if tgt_class == "Audio/Sink" or (not tgt_class and tgt_name):
                     _run_tool("pw-link", ["-d", str(obj["id"])])
-            elif clear_inbound and dst_nid is not None and inid == dst_nid:
-                src_name = str(((nodes_by_id.get(onid, {}).get("info") or {}).get("props") or {}).get("node.name", ""))
-                if onid != src_nid and src_name:
+                    removed_conflict = True
+            elif clear_inbound and dst_nid is not None and inid == dst_nid and onid != src_nid:
+                src_props = (nodes_by_id.get(onid, {}).get("info") or {}).get("props") or {}
+                src_class = str(src_props.get("media.class", ""))
+                src_name = str(src_props.get("node.name", ""))
+                if src_class in ("Audio/Source", "Audio/Source/Virtual") or (not src_class and src_name):
                     _run_tool("pw-link", ["-d", str(obj["id"])])
+                    removed_conflict = True
 
-        linked = False
+        if already_linked and not removed_conflict:
+            return True
+
+        linked = already_linked
         for ch in ("FL", "FR"):
             rc, _ = _run_tool("pw-link", [f"{src_node_name}:{src_prefix}_{ch}", f"{dst_node_name}:{dst_prefix}_{ch}"])
             linked = linked or (rc == 0)
@@ -433,9 +457,39 @@ class LinuxAudioBackend:
                     linked = linked or (rc == 0)
         return linked
 
+    def get_virtual_channel_link_targets(self) -> dict[str, set[str]]:
+        """Return currently linked physical sink/source names per virtual OpenSonar channel."""
+        targets: dict[str, set[str]] = {r: set() for r in VIRTUAL_SINK_NAMES}
+        targets[VirtualAudioDevice.CHAT_CAPTURE.value] = set()
+        if not shutil.which("pw-dump"):
+            return targets
+        objs = self._pw_dump()
+        if not objs:
+            return targets
+        nodes_by_id = {int(o["id"]): o for o in objs if o.get("type") == "PipeWire:Interface:Node"}
+        rev_sinks = {v: k for k, v in VIRTUAL_SINK_NAMES.items()}
+        for obj in objs:
+            if obj.get("type") != "PipeWire:Interface:Link":
+                continue
+            li = obj.get("info") or {}
+            onid = li.get("output-node-id")
+            inid = li.get("input-node-id")
+            if onid is None or inid is None:
+                continue
+            onid_i, inid_i = int(onid), int(inid)
+            out_props = (nodes_by_id.get(onid_i, {}).get("info") or {}).get("props") or {}
+            in_props = (nodes_by_id.get(inid_i, {}).get("info") or {}).get("props") or {}
+            out_name = str(out_props.get("node.name", ""))
+            in_name = str(in_props.get("node.name", ""))
+            if out_name in rev_sinks and str(in_props.get("media.class", "")) == "Audio/Sink" and in_name:
+                targets[rev_sinks[out_name]].add(in_name)
+            elif in_name == VIRTUAL_MIC_SOURCE and str(out_props.get("media.class", "")) in ("Audio/Source", "Audio/Source/Virtual") and out_name:
+                targets[VirtualAudioDevice.CHAT_CAPTURE.value].add(out_name)
+        return targets
+
     def route_virtual_channel_to_device(self, role: str, target_device_id: str) -> bool:
         """Individually route a single virtual channel (game/chat/media/aux/mic) to a physical device."""
-        if not target_device_id:
+        if not target_device_id or str(target_device_id).startswith(("OpenSonar_", "lordos_voice_")):
             return False
         if role == VirtualAudioDevice.CHAT_CAPTURE.value:
             if shutil.which("pw-link") and shutil.which("pw-dump"):
@@ -496,7 +550,7 @@ class LinuxAudioBackend:
                 if rc == 0:
                     created.append(sname)
             role_sink = eff_targets.get(role.value) or eff_sink
-            if role_sink:
+            if role_sink and not str(role_sink).startswith(("OpenSonar_", "lordos_voice_")):
                 self._pw_relink_ports(sname, "monitor", role_sink, "playback", clear_outbound=True)
 
         if VIRTUAL_MIC_SOURCE not in existing:
@@ -510,7 +564,7 @@ class LinuxAudioBackend:
                 created.append(VIRTUAL_MIC_SOURCE)
 
         mic_src = eff_targets.get(VirtualAudioDevice.CHAT_CAPTURE.value) or target_source
-        if mic_src and shutil.which("pw-link"):
+        if mic_src and not str(mic_src).startswith(("OpenSonar_", "lordos_voice_")) and shutil.which("pw-link"):
             self._pw_relink_ports(mic_src, "capture", VIRTUAL_MIC_SOURCE, "input", clear_outbound=False, clear_inbound=True)
 
         return {

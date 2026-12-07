@@ -24,7 +24,11 @@ logger = logging.getLogger("opensonar")
 
 
 def _set_process_name(name: str = "open-sonar") -> None:
-    """Set OS process comm name so docks and task bars show OpenSonar instead of python3."""
+    """Set OS process comm and PulseAudio/PipeWire client metadata to OpenSonar."""
+    os.environ.setdefault("PULSE_PROP_application.name", "OpenSonar")
+    os.environ.setdefault("PULSE_PROP_application.id", "open-sonar")
+    os.environ.setdefault("PULSE_PROP_application.icon_name", "open-sonar-classic")
+    os.environ.setdefault("PULSE_PROP_application.process.binary", "open-sonar")
     try:
         libc = ctypes.CDLL("libc.so.6")
         libc.prctl(15, name.encode("ascii", "ignore")[:15], 0, 0, 0)

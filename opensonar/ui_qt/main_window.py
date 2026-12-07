@@ -259,7 +259,6 @@ class OpenSonarQtApp:
         if self._allow_background:
             self._setup_tray()
         self.refresh_all_state()
-        self._pulse_meter.start()
         self._meter_timer.start()
         self._anim_timer.start()
         self._session_timer.start()
@@ -998,6 +997,10 @@ class OpenSonarQtApp:
 
         self.stack.updateGeometry()
         self.scroll.verticalScrollBar().setValue(0)
+        self._pulse_meter.sync_targets(
+            self.sessions,
+            include_mic=(tab_key == VirtualAudioDevice.CHAT_CAPTURE.value),
+        )
 
     def refresh_all_state(self) -> None:
         self.selected_configs = self.store.get_selected_configs()
@@ -1021,7 +1024,12 @@ class OpenSonarQtApp:
             renders = [d for d in self.devices if d["data_flow"] == "render" and not d.get("is_virtual")]
         if not renders:
             renders = [d for d in self.devices if d["data_flow"] == "render"]
-        captures = [d for d in self.devices if d["data_flow"] == "capture" and not d.get("is_virtual")]
+        captures = [
+            d for d in self.devices
+            if d["data_flow"] == "capture" and not d.get("is_virtual") and not str(d.get("id", "")).startswith("lordos_voice_")
+        ]
+        if not captures:
+            captures = [d for d in self.devices if d["data_flow"] == "capture" and not d.get("is_virtual")]
         if not captures:
             captures = [d for d in self.devices if d["data_flow"] == "capture"]
         return renders, captures
@@ -1151,7 +1159,11 @@ class OpenSonarQtApp:
         self.sessions = self.audio.backend.list_sessions(bindings)
         self._last_session_sig = self._session_sig(self.sessions)
         self.routing_board.render(self.sessions, self.virtual_status.get("channels", {}))
-        self._pulse_meter.sync_targets(self.sessions, force_channels=True)
+        self._pulse_meter.sync_targets(
+            self.sessions,
+            force_channels=True,
+            include_mic=(self.active_tab == VirtualAudioDevice.CHAT_CAPTURE.value),
+        )
         with self._activity_lock:
             self._live_sessions = {str(s["id"]) for s in self.sessions if s.get("playing")}
 
@@ -1165,7 +1177,10 @@ class OpenSonarQtApp:
             self.sessions = new_sessions
             self._last_session_sig = sig
             self.routing_board.render(self.sessions, self.virtual_status.get("channels", {}))
-        self._pulse_meter.sync_targets(new_sessions)
+        self._pulse_meter.sync_targets(
+            new_sessions,
+            include_mic=(self.active_tab == VirtualAudioDevice.CHAT_CAPTURE.value),
+        )
         with self._activity_lock:
             self._live_sessions = {str(s["id"]) for s in new_sessions if s.get("playing")}
 
@@ -1584,8 +1599,7 @@ class OpenSonarQtApp:
             self.show_toast(f"Master physical output set: {did}")
         elif flow == "capture":
             self.store.set_kv("SELECTED_CAPTURE_DEVICE", did)
-            if self.audio._bridge_active:
-                self.virtual_status = self.audio.start_virtual_bridge()
+            self.virtual_status = self.audio.set_channel_target_device(VirtualAudioDevice.CHAT_CAPTURE.value, did)
             self.show_toast(f"Default microphone set: {did}")
         elif flow == "stream":
             self.store.set_kv("SELECTED_STREAM_OUTPUT_DEVICE", did)
@@ -1653,7 +1667,10 @@ class OpenSonarQtApp:
         while not self._closed:
             if self._ui_visible:
                 try:
-                    self._pulse_meter.sync_targets(self.sessions)
+                    self._pulse_meter.sync_targets(
+                        self.sessions,
+                        include_mic=(self.active_tab == VirtualAudioDevice.CHAT_CAPTURE.value),
+                    )
                     act = self.audio.backend.get_active_audio_activity()
                     ch = dict(act.get("channels") or {})
                     sess = set(act.get("sessions") or set())
@@ -1775,6 +1792,7 @@ class OpenSonarQtApp:
 
     def hide_to_background(self) -> None:
         self._ui_visible = False
+        self._pulse_meter.pause()
         self._meter_timer.stop()
         self._anim_timer.stop()
         self._session_timer.stop()
@@ -1805,6 +1823,12 @@ class OpenSonarQtApp:
         if self._closed:
             return
         self._ui_visible = True
+        self._pulse_meter.start()
+        self._pulse_meter.sync_targets(
+            self.sessions,
+            force_channels=True,
+            include_mic=(self.active_tab == VirtualAudioDevice.CHAT_CAPTURE.value),
+        )
         if not self._meter_timer.isActive():
             self._meter_timer.start()
         if not self._anim_timer.isActive():
@@ -1866,5 +1890,11 @@ class OpenSonarQtApp:
             self.hide_to_background()
         else:
             self._ui_visible = True
+            self._pulse_meter.start()
+            self._pulse_meter.sync_targets(
+                self.sessions,
+                force_channels=True,
+                include_mic=(self.active_tab == VirtualAudioDevice.CHAT_CAPTURE.value),
+            )
             self.root.show()
         return self.app.exec()
