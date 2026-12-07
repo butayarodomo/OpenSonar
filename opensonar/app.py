@@ -3,20 +3,93 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import logging
+import os
+import sys
 import threading
 import time
+from pathlib import Path
 
 from . import __app_name__, __version__
 from .audio_manager import AudioManager
+from .ipc import SingleInstanceServer, send_ipc_command
 from .store import SonarStore
-from .ui_tk import OpenSonarApp
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("opensonar")
+
+
+def _set_process_name(name: str = "open-sonar") -> None:
+    """Set OS process comm name so docks and task bars show OpenSonar instead of python3."""
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.prctl(15, name.encode("ascii", "ignore")[:15], 0, 0, 0)
+    except Exception:
+        pass
+
+
+def _ensure_display_env(wait_seconds: float = 0.0) -> bool:
+    """Ensure Wayland/X11 env vars exist when launched early from systemd user / autostart."""
+    runtime_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    if runtime_dir.exists() and "XDG_RUNTIME_DIR" not in os.environ:
+        os.environ["XDG_RUNTIME_DIR"] = str(runtime_dir)
+
+    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    while True:
+        has_wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
+        has_x11 = bool(os.environ.get("DISPLAY"))
+        if not has_wayland and runtime_dir.exists():
+            wsocks = sorted(
+                p.name for p in runtime_dir.glob("wayland-[0-9]*")
+                if p.is_socket() and not p.name.endswith(".lock")
+            )
+            if wsocks:
+                os.environ["WAYLAND_DISPLAY"] = wsocks[0]
+                has_wayland = True
+
+        x0 = Path("/tmp/.X11-unix/X0")
+        if not has_x11 and x0.is_socket():
+            os.environ["DISPLAY"] = ":0"
+            has_x11 = True
+
+        if "XAUTHORITY" not in os.environ:
+            for candidate in (runtime_dir / "lord-xauth.0", Path.home() / ".Xauthority"):
+                if candidate.is_file():
+                    os.environ["XAUTHORITY"] = str(candidate)
+                    break
+
+        if has_wayland and "QT_QPA_PLATFORM" not in os.environ:
+            os.environ["QT_QPA_PLATFORM"] = "wayland;xcb"
+
+        if has_wayland or has_x11:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
+def _create_ui_app(ui_mode: str, store: SonarStore, audio: AudioManager, on_quit_cb, allow_background: bool = True):
+    """Instantiate the SteelSeries GG Sonar PyQt6 UI (default) or Tkinter fallback."""
+    if ui_mode == "tk":
+        from .ui_tk import OpenSonarApp
+
+        return OpenSonarApp(store, audio, on_quit_cb=on_quit_cb, allow_background=allow_background), "tk"
+
+    try:
+        from .ui_qt import OpenSonarQtApp
+
+        return OpenSonarQtApp(store, audio, on_quit_cb=on_quit_cb, allow_background=allow_background), "qt"
+    except Exception as exc:
+        if ui_mode == "qt":
+            raise
+        logger.warning("PyQt6 UI unavailable (%s); falling back to Tkinter UI", exc)
+        from .ui_tk import OpenSonarApp
+
+        return OpenSonarApp(store, audio, on_quit_cb=on_quit_cb, allow_background=allow_background), "tk"
 
 
 def _start_tray_icon(on_show, on_quit) -> None:
@@ -49,50 +122,120 @@ def _start_tray_icon(on_show, on_quit) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _set_process_name("open-sonar")
     parser = argparse.ArgumentParser(description="OpenSonar Pure Native Linux Audio Mixer & DSP")
     parser.add_argument("--headless", action="store_true", help="Run background audio DSP engine without GUI window")
+    parser.add_argument("--background", "--tray", action="store_true", help="Start hidden in background on boot/login")
+    parser.add_argument("--quit", action="store_true", help="Quit a running background OpenSonar instance")
     parser.add_argument("--db", type=str, default=None, help="Custom SQLite database path")
+    parser.add_argument("--ui", choices=("auto", "qt", "tk"), default="auto", help="Select desktop UI toolkit")
     args = parser.parse_args(argv)
+
+    if args.quit:
+        send_ipc_command("QUIT", timeout=0.6)
+        return 0
+
+    if not args.headless:
+        if args.background:
+            if send_ipc_command("PING", timeout=0.35) == "PONG":
+                logger.info("OpenSonar is already running in background")
+                return 0
+        else:
+            if send_ipc_command("SHOW", timeout=0.45) == "OK":
+                logger.info("Raised existing OpenSonar background window")
+                return 0
 
     store = SonarStore(db_path=args.db)
     audio = AudioManager(store)
+    autostart_bridge = store.get_bool("VIRTUAL_BRIDGE_AUTOSTART", True)
+    bridge_ready_all = False
+    if autostart_bridge:
+        st = audio.start_virtual_bridge()
+        chans = (st.get("channels") or {}) if isinstance(st, dict) else {}
+        bridge_ready_all = bool(st.get("bridgeActive")) and len(chans) == 5 and all(c.get("bridgeReady") for c in chans.values())
     logger.info("OpenSonar v%s pure native engine started", __version__)
 
+    if not args.headless:
+        # When launched from systemd --user at boot, wait briefly for Wayland/X11 socket & export env vars
+        display_ok = _ensure_display_env(wait_seconds=15.0 if args.background else 1.5)
+        if not display_ok:
+            logger.warning("No graphical display detected; continuing in background audio engine mode")
+            args.headless = True
+
     if args.headless:
+        headless_stop = threading.Event()
+        headless_ipc = SingleInstanceServer(
+            on_show=lambda: None,
+            on_quit=headless_stop.set,
+        )
+        headless_ipc.start()
         try:
-            while True:
-                time.sleep(0.5)
+            while not headless_stop.wait(0.5):
+                pass
         except KeyboardInterrupt:
             pass
+        headless_ipc.stop()
         audio.shutdown()
         store.close()
         return 0
 
     cleaned = threading.Event()
+    ipc_server_holder: list[SingleInstanceServer] = []
 
     def _cleanup() -> None:
         if cleaned.is_set():
             return
         cleaned.set()
+        for srv in ipc_server_holder:
+            srv.stop()
         audio.shutdown()
         store.close()
 
-    app = OpenSonarApp(store, audio, on_quit_cb=_cleanup)
+    app, active_ui = _create_ui_app(args.ui, store, audio, _cleanup, allow_background=True)
 
     def _show_window() -> None:
         try:
-            app.root.after(0, lambda: (app.root.deiconify(), app.root.lift()))
+            if active_ui == "qt":
+                app.request_show()
+            else:
+                app.root.after(0, app.show_window)
         except Exception:
             pass
 
     def _quit_app() -> None:
         try:
-            app.root.after(0, app.close)
+            if active_ui == "qt":
+                app.request_quit()
+            else:
+                app.root.after(0, app.quit_app)
         except Exception:
             _cleanup()
 
-    _start_tray_icon(_show_window, _quit_app)
-    rc = app.run()
+    if autostart_bridge and not bridge_ready_all:
+        def _boot_bridge_retry() -> None:
+            for _ in range(12):
+                if cleaned.is_set():
+                    return
+                time.sleep(1.0)
+                st = audio.start_virtual_bridge()
+                chans = (st.get("channels") or {}) if isinstance(st, dict) else {}
+                if st.get("bridgeActive") and len(chans) == 5 and all(c.get("bridgeReady") for c in chans.values()):
+                    if active_ui == "qt":
+                        try:
+                            app.request_refresh()
+                        except Exception:
+                            pass
+                    return
+
+        threading.Thread(target=_boot_bridge_retry, daemon=True).start()
+
+    ipc = SingleInstanceServer(on_show=_show_window, on_quit=_quit_app)
+    if ipc.start():
+        ipc_server_holder.append(ipc)
+    if active_ui == "tk":
+        _start_tray_icon(_show_window, _quit_app)
+
+    rc = app.run(start_hidden=bool(args.background))
     _cleanup()
     return rc
 

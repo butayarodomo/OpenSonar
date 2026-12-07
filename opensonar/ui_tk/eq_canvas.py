@@ -326,7 +326,7 @@ class ParametricEQPanel(tk.Frame):
             for f, db in zip(freqs, dbs):
                 pts.extend([self._freq_to_x(f), self._db_to_y(db)])
             if len(pts) >= 4:
-                c.create_line(*pts, fill=accent if eq_on else "#5a667a", width=2.5, smooth=True)
+                c.create_line(*pts, fill=accent if eq_on else "#5a667a", width=3, smooth=True)
 
         # Draw 10 filter handles
         for idx in range(1, 11):

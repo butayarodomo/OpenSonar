@@ -60,12 +60,20 @@ SIDEBAR_TABS = [
 class OpenSonarApp:
     """Ergonomic Linux-native Tkinter audio hub connected directly in-process to SonarStore & AudioManager."""
 
-    def __init__(self, store: SonarStore, audio: AudioManager, on_quit_cb=None) -> None:
+    def __init__(
+        self,
+        store: SonarStore,
+        audio: AudioManager,
+        on_quit_cb=None,
+        allow_background: bool = True,
+    ) -> None:
         self.store = store
         self.audio = audio
         self._on_quit_cb = on_quit_cb
+        self._allow_background = bool(allow_background)
+        self._force_quit = False
 
-        self.root = tk.Tk()
+        self.root = tk.Tk(className="open-sonar")
         self.root.title(f"{__app_name__} v{__version__} — Linux Native Audio")
         self.root.geometry("1280x860")
         self.root.minsize(920, 650)
@@ -518,7 +526,7 @@ class OpenSonarApp:
 
         tk.Label(
             fb_card,
-            text="OpenSonar v2.0.0 — Clean-room Linux clone of SteelSeries GG Sonar.",
+            text=f"OpenSonar v{__version__} — Clean-room Linux clone of SteelSeries GG Sonar.",
             bg=CARD, fg=MUTED, font=FONT_SMALL, pady=8,
         ).pack(anchor="w")
 
@@ -1064,13 +1072,35 @@ class OpenSonarApp:
     def show_toast(self, msg: str) -> None:
         self.lbl_toast.configure(text=msg)
 
+    def hide_to_background(self) -> None:
+        try:
+            self.root.withdraw()
+        except Exception:
+            pass
+
+    def show_window(self) -> None:
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+
     def _handle_close(self) -> None:
+        if self._allow_background and not self._force_quit:
+            self.hide_to_background()
+            return
+        self.close()
+
+    def quit_app(self) -> None:
+        self._force_quit = True
         self.close()
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        self._force_quit = True
         self.audio.remove_meter_listener(self._meter_listener)
         if self._save_timer is not None:
             try:
@@ -1085,6 +1115,8 @@ class OpenSonarApp:
         except Exception:
             pass
 
-    def run(self) -> int:
+    def run(self, start_hidden: bool = False) -> int:
+        if start_hidden and self._allow_background:
+            self.hide_to_background()
         self.root.mainloop()
         return 0

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import gzip
 import io
+import math
 import os
+import struct
 import tarfile
 import time
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -26,17 +29,108 @@ Name=OpenSonar
 GenericName=Spatial Audio Mixer & DSP
 Comment=Standalone Sonar audio mixer, 10-band parametric EQ, spatial audio, and ClearCast-style mic denoiser
 Exec=/usr/bin/open-sonar
-Icon=open-sonar
+TryExec=/usr/bin/open-sonar
+Icon=open-sonar-classic
 Terminal=false
 Categories=AudioVideo;Audio;Mixer;Settings;
 StartupNotify=true
+StartupWMClass=open-sonar
+"""
+
+AUTOSTART_ENTRY = """[Desktop Entry]
+Type=Application
+Version=1.0
+Name=OpenSonar
+Comment=OpenSonar Audio Mixer & PipeWire Virtual Sinks (Background Service)
+Exec=/usr/bin/open-sonar --background
+TryExec=/usr/bin/open-sonar
+Icon=open-sonar-classic
+Terminal=false
+Categories=AudioVideo;Audio;Mixer;
+X-GNOME-Autostart-enabled=true
+StartupWMClass=open-sonar
+"""
+
+SYSTEMD_USER_UNIT = """[Unit]
+Description=OpenSonar Audio Mixer & PipeWire Virtual Sinks (Background Service)
+After=pipewire.service pipewire-pulse.service wireplumber.service dbus.service
+Wants=pipewire.service pipewire-pulse.service wireplumber.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/open-sonar --background
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
 """
 
 LAUNCHER_SH = """#!/usr/bin/env bash
 set -euo pipefail
 export PYTHONPATH="/opt/open-sonar${PYTHONPATH:+:$PYTHONPATH}"
-exec python3 /opt/open-sonar/run_opensonar.py "$@"
+exec -a open-sonar python3 /opt/open-sonar/run_opensonar.py "$@"
 """
+
+
+def _render_icon_png(size: int) -> bytes:
+    """Render an anti-aliased OpenSonar PNG icon matching the classic SVG icon 1:1."""
+    ss = 3
+    w = size * ss
+    outer_r = w * (28.0 / 128.0)
+    in_pad = w * (8.0 / 128.0)
+    in_r = w * (24.0 / 128.0)
+    cx = cy = w * 0.5
+    ring_r = w * (34.0 / 128.0)
+    half_sw = w * (5.0 / 128.0)
+    dot_r = w * (10.0 / 128.0)
+
+    def _in_round_rect(x: float, y: float, x0: float, y0: float, x1: float, y1: float, r: float) -> bool:
+        if x < x0 or x > x1 or y < y0 or y > y1:
+            return False
+        dx = max(x0 + r - x, 0.0, x - (x1 - r))
+        dy = max(y0 + r - y, 0.0, y - (y1 - r))
+        return dx * dx + dy * dy <= r * r
+
+    rows = bytearray()
+    n = ss * ss
+    for py in range(size):
+        rows.append(0)
+        for px in range(size):
+            r_acc = g_acc = b_acc = a_acc = 0
+            for sy in range(ss):
+                for sx in range(ss):
+                    x = px * ss + sx + 0.5
+                    y = py * ss + sy + 0.5
+                    if not _in_round_rect(x, y, 0.0, 0.0, float(w), float(w), outer_r):
+                        continue
+                    a_acc += 255
+                    if not _in_round_rect(x, y, in_pad, in_pad, w - in_pad, w - in_pad, in_r):
+                        r_acc += 12
+                        g_acc += 15
+                        b_acc += 20
+                        continue
+                    dx, dy = x - cx, y - cy
+                    dist = math.hypot(dx, dy)
+                    # SVG circle stroke-dasharray="110 100" spans ~185.4 deg clockwise from 3 o'clock
+                    ang = math.degrees(math.atan2(dy, dx)) % 360.0
+                    on_arc = abs(dist - ring_r) <= half_sw and (ang <= 185.4)
+                    if on_arc or dist <= dot_r:
+                        r_acc += 255
+                        g_acc += 255
+                        b_acc += 255
+                    else:
+                        r_acc += 255
+                        g_acc += 107
+                        b_acc += 26
+            rows.extend((r_acc // n, g_acc // n, b_acc // n, a_acc // n))
+
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    idat = zlib.compress(bytes(rows), 9)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 POSTINST_SH = """#!/bin/sh
 set -e
@@ -46,11 +140,43 @@ fi
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
   gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
 fi
+if [ "$1" = "configure" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  for rdir in /run/user/[0-9]*; do
+    [ -S "$rdir/bus" ] || continue
+    uid="${rdir##*/}"
+    uname="$(id -nu "$uid" 2>/dev/null || true)"
+    [ -n "$uname" ] || continue
+    if command -v runuser >/dev/null 2>&1; then
+      runuser -u "$uname" -- env XDG_RUNTIME_DIR="$rdir" DBUS_SESSION_BUS_ADDRESS="unix:path=$rdir/bus" \
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+      runuser -u "$uname" -- env XDG_RUNTIME_DIR="$rdir" DBUS_SESSION_BUS_ADDRESS="unix:path=$rdir/bus" \
+        systemctl --user restart open-sonar.service >/dev/null 2>&1 || true
+    fi
+  done
+fi
 exit 0
 """
 
 PRERM_SH = """#!/bin/sh
 set -e
+if [ -x /usr/bin/open-sonar ]; then
+  /usr/bin/open-sonar --quit >/dev/null 2>&1 || true
+fi
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  for rdir in /run/user/[0-9]*; do
+    [ -S "$rdir/bus" ] || continue
+    uid="${rdir##*/}"
+    uname="$(id -nu "$uid" 2>/dev/null || true)"
+    [ -n "$uname" ] || continue
+    if command -v runuser >/dev/null 2>&1; then
+      runuser -u "$uname" -- env XDG_RUNTIME_DIR="$rdir" DBUS_SESSION_BUS_ADDRESS="unix:path=$rdir/bus" \
+        systemctl --user stop open-sonar.service >/dev/null 2>&1 || true
+    fi
+  done
+fi
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  find /opt/open-sonar -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+fi
 exit 0
 """
 
@@ -71,6 +197,19 @@ def _add_tar_dir(tf: tarfile.TarFile, arcname: str, mtime: int) -> None:
     ti = tarfile.TarInfo(name=arcname)
     ti.type = tarfile.DIRTYPE
     ti.mode = 0o755
+    ti.uid = 0
+    ti.gid = 0
+    ti.uname = "root"
+    ti.gname = "root"
+    ti.mtime = mtime
+    tf.addfile(ti)
+
+
+def _add_tar_symlink(tf: tarfile.TarFile, arcname: str, linkname: str, mtime: int) -> None:
+    ti = tarfile.TarInfo(name=arcname)
+    ti.type = tarfile.SYMTYPE
+    ti.linkname = linkname
+    ti.mode = 0o777
     ti.uid = 0
     ti.gid = 0
     ti.uname = "root"
@@ -109,7 +248,7 @@ def _ar_pack(members: list[tuple[str, bytes]], mtime: int) -> bytes:
     return bytes(buf)
 
 
-def build_deb(version: str = "2.0.0") -> Path:
+def build_deb(version: str = "0.1.0") -> Path:
     DIST_DIR.mkdir(parents=True, exist_ok=True)
     mtime = int(time.time())
     total_payload_bytes = 0
@@ -130,13 +269,30 @@ def build_deb(version: str = "2.0.0") -> Path:
     total_payload_bytes += len(launcher_src)
     data_files.append(("./opt/open-sonar/run_opensonar.py", launcher_src, 0o644))
 
-    for arc, txt, mode in (
+    svg_bytes = SVG_ICON.encode("utf-8")
+    icon_entries: list[tuple[str, bytes, int]] = [
         ("./usr/bin/open-sonar", LAUNCHER_SH.encode("utf-8"), 0o755),
         ("./usr/share/applications/open-sonar.desktop", DESKTOP_ENTRY.encode("utf-8"), 0o644),
-        ("./usr/share/icons/hicolor/scalable/apps/open-sonar.svg", SVG_ICON.encode("utf-8"), 0o644),
-    ):
+        ("./etc/xdg/autostart/open-sonar.desktop", AUTOSTART_ENTRY.encode("utf-8"), 0o644),
+        ("./usr/lib/systemd/user/open-sonar.service", SYSTEMD_USER_UNIT.encode("utf-8"), 0o644),
+        ("./usr/share/icons/hicolor/scalable/apps/open-sonar.svg", svg_bytes, 0o644),
+        ("./usr/share/icons/hicolor/scalable/apps/open-sonar-classic.svg", svg_bytes, 0o644),
+        ("./usr/share/pixmaps/open-sonar.png", _render_icon_png(128), 0o644),
+        ("./usr/share/pixmaps/open-sonar.svg", svg_bytes, 0o644),
+        ("./usr/share/pixmaps/open-sonar-classic.png", _render_icon_png(128), 0o644),
+    ]
+    for sz in (16, 24, 32, 48, 64, 128, 256):
+        png_bytes = _render_icon_png(sz)
+        icon_entries.append((f"./usr/share/icons/hicolor/{sz}x{sz}/apps/open-sonar.png", png_bytes, 0o644))
+        icon_entries.append((f"./usr/share/icons/hicolor/{sz}x{sz}/apps/open-sonar-classic.png", png_bytes, 0o644))
+
+    for arc, txt, mode in icon_entries:
         total_payload_bytes += len(txt)
         data_files.append((arc, txt, mode))
+
+    symlinks: list[tuple[str, str]] = [
+        ("./etc/systemd/user/default.target.wants/open-sonar.service", "/usr/lib/systemd/user/open-sonar.service"),
+    ]
 
     def _build_data(tf: tarfile.TarFile) -> None:
         dirs: set[str] = {"."}
@@ -145,10 +301,17 @@ def build_deb(version: str = "2.0.0") -> Path:
             while parent and parent not in dirs:
                 dirs.add(parent)
                 parent = os.path.dirname(parent)
+        for arc, _lnk in symlinks:
+            parent = os.path.dirname(arc)
+            while parent and parent not in dirs:
+                dirs.add(parent)
+                parent = os.path.dirname(parent)
         for d in sorted(dirs):
             _add_tar_dir(tf, d if d == "." else d + "/", mtime)
         for arc, data, mode in data_files:
             _add_tar_bytes(tf, arc, data, mode, mtime)
+        for arc, lnk in symlinks:
+            _add_tar_symlink(tf, arc, lnk, mtime)
 
     data_tar_gz = _tar_gz_bytes(_build_data)
     installed_kb = max(1, (total_payload_bytes + 1023) // 1024)
@@ -161,8 +324,8 @@ def build_deb(version: str = "2.0.0") -> Path:
         f"Architecture: all\n"
         f"Installed-Size: {installed_kb}\n"
         f"Maintainer: OpenSonar Contributors <opensonar@localhost>\n"
-        f"Depends: python3 (>= 3.10), python3-tk, python3-numpy, pulseaudio-utils | pipewire-pulse\n"
-        f"Recommends: python3-scipy, python3-sounddevice, libportaudio2, pipewire\n"
+        f"Depends: python3 (>= 3.10), python3-pyqt6, python3-numpy, pulseaudio-utils | pipewire-bin\n"
+        f"Recommends: python3-scipy, python3-sounddevice, libportaudio2, pipewire, python3-tk\n"
         f"Description: Linux clone of SteelSeries GG Sonar audio mixer & 10-band EQ\n"
         f" Clean-room open-source Linux clone of SteelSeries GG Sonar providing\n"
         f" Classic/Streamer multi-channel mixer, ChatMix dial, 10-band parametric EQ,\n"

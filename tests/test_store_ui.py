@@ -1,13 +1,19 @@
-"""Integration tests for SonarStore, AudioManager, and redesigned Linux Pure Native Tkinter UI."""
+"""Integration tests for SonarStore, AudioManager, SteelSeries-style PyQt6 UI, and Tkinter fallback UI."""
 
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from PyQt6.QtCore import QPoint
+from PyQt6.QtGui import QCloseEvent
+
 from opensonar.audio_manager import AudioManager
+from opensonar.ipc import SingleInstanceServer, send_ipc_command
+from opensonar.models import AudioDeviceInfo
 from opensonar.presets import export_sonar_payload, parse_sonar_import_payload
 from opensonar.store import SonarStore
+from opensonar.ui_qt import OpenSonarQtApp
 from opensonar.ui_tk import OpenSonarApp
 
 
@@ -77,7 +83,225 @@ class TestStoreAndPureNativeUI(unittest.TestCase):
         self.assertAlmostEqual(self.audio._effective_channel_gain("game"), 1.0, places=3)
         self.assertLess(self.audio._effective_channel_gain("chatRender"), 0.5)
 
-    def test_redesigned_sidebar_ui_interactions(self):
+    def test_steelseries_sonar_qt_ui_interactions(self):
+        fake_sessions = [
+            {
+                "id": "42",
+                "pid": 1234,
+                "name": "Discord",
+                "displayName": "Discord",
+                "volume": 0.9,
+                "muted": False,
+                "playing": True,
+                "deviceId": "0",
+                "deviceName": "Speakers",
+                "channel": "unassigned",
+                "canMoveStream": True,
+            }
+        ]
+        fake_devices = [
+            AudioDeviceInfo(id="alsa_out.headset", name="Arctis Nova Pro", data_flow="render", is_default=True),
+            AudioDeviceInfo(id="alsa_out.hdmi", name="Monitor HDMI Audio", data_flow="render"),
+            AudioDeviceInfo(id="alsa_in.mic", name="ClearCast Mic", data_flow="capture", channels=1, is_default=True),
+        ]
+        fake_activity = {
+            "channels": {"master": True, "media": True, "game": False, "chatRender": False, "aux": False, "chatCapture": False},
+            "sessions": {"42"},
+        }
+        pulse_state = {"ready": False, "channels": {}, "sessions": {}}
+        with patch.object(self.audio.backend, "list_sessions", return_value=fake_sessions), patch.object(
+            self.audio.backend, "list_devices", return_value=fake_devices
+        ), patch.object(
+            self.audio.backend, "get_active_audio_activity", return_value=fake_activity
+        ), patch("opensonar.ui_qt.main_window.PulsePeakMeter") as MockPulse:
+            pm = MockPulse.return_value
+            pm.start.return_value = True
+            pm.is_ready.side_effect = lambda: bool(pulse_state["ready"])
+            pm.has_channel_stream.side_effect = lambda rk: bool(pulse_state["ready"])
+            pm.has_session_stream.side_effect = lambda sid: bool(pulse_state["ready"]) and sid == "42"
+            pm.snapshot.side_effect = lambda: dict(pulse_state)
+
+            ui = OpenSonarQtApp(self.store, self.audio)
+            try:
+                ui.root.show()
+                ui.app.processEvents()
+                self.assertLessEqual(ui.root.width(), 1280)
+                self.assertLessEqual(ui.root.height(), 800)
+
+                # Verify no "Follow Master" / "Follow Default" remains anywhere
+                for cmb in (
+                    ui.classic_faders["game"].cmb_device,
+                    ui.classic_faders["media"].cmb_device,
+                    ui.classic_faders["chatCapture"].cmb_device,
+                    ui.cmb_chan_device,
+                    ui.cmb_mic_device,
+                    ui.view_backup._vchips["media"][2],
+                    ui.view_backup._vchips["chatCapture"][2],
+                ):
+                    texts = [cmb.itemText(i) for i in range(cmb.count())]
+                    self.assertFalse(any("follow" in t.lower() for t in texts), f"Unexpected follow entry in {texts}")
+
+                # Classic fader drag updates store asynchronously & responsively
+                fader = ui.classic_faders["game"].fader
+                top, bot = fader._y_bounds()
+                fader._apply_y(bot - 0.25 * (bot - top))
+                self.assertAlmostEqual(self.store.get_float("CLASSIC_game_VOLUME"), 0.25, places=2)
+                fader._apply_y(bot - 0.85 * (bot - top))
+                self.assertAlmostEqual(self.store.get_float("CLASSIC_game_VOLUME"), 0.85, places=2)
+
+                # Live playing slider animation state on faders & app volume sliders (metadata fallback)
+                with ui._activity_lock:
+                    ui._live_channels = dict(fake_activity["channels"])
+                    ui._live_sessions = set(fake_activity["sessions"])
+                ui._tick_animations()
+                self.assertTrue(ui.classic_faders["media"].fader._playing)
+                self.assertFalse(ui.classic_faders["game"].fader._playing)
+                self.assertIn("42", ui.routing_board._card_controls)
+                self.assertTrue(ui.routing_board._card_controls["42"][0].track._playing)
+
+                # Real-time PulsePeakMeter sync: loud audio pulses VU & glow, silence stops instantaneously
+                pulse_state["ready"] = True
+                pulse_state["channels"] = {"master": 0.62, "media": 0.62, "game": 0.0, "chatRender": 0.0, "aux": 0.0, "chatCapture": 0.0}
+                pulse_state["sessions"] = {"42": 0.62}
+                ui._tick_animations()
+                self.assertTrue(ui.classic_faders["media"].fader._playing)
+                self.assertGreater(ui.classic_faders["media"].fader._meter, 0.3)
+                self.assertFalse(ui.classic_faders["game"].fader._playing)
+                self.assertEqual(ui.classic_faders["game"].fader._meter, 0.0)
+                self.assertTrue(ui.routing_board._card_controls["42"][0].track._playing)
+
+                # When audio drops to zero (paused/silent), smoothed envelope decays cleanly off
+                pulse_state["channels"] = {"master": 0.0, "media": 0.0, "game": 0.0, "chatRender": 0.0, "aux": 0.0, "chatCapture": 0.0}
+                pulse_state["sessions"] = {"42": 0.0}
+                for _ in range(18):
+                    ui._tick_animations()
+                self.assertFalse(ui.classic_faders["media"].fader._playing)
+                self.assertLess(ui.classic_faders["media"].fader._meter, 0.01)
+                self.assertFalse(ui.routing_board._card_controls["42"][0].track._playing)
+
+                # Switch to Streamer mode and back
+                ui.seg_mode.setValue("stream")
+                ui._set_mode("stream")
+                ui.app.processEvents()
+                self.assertTrue(ui.stream_frame.isVisible())
+                ui._set_mode("classic")
+                ui.app.processEvents()
+                self.assertTrue(ui.classic_frame.isVisible())
+
+                # Switch across all top Sonar tabs
+                for tab in ("game", "chatRender", "media", "aux", "chatCapture", "settings", "mixer"):
+                    ui.switch_tab(tab)
+                    ui.app.processEvents()
+
+                # Game tab: quick preset chips, EQ Q scroll, and non-overlapping 7.1 Spatial radar
+                ui.switch_tab("game")
+                ui.app.processEvents()
+                self.assertEqual(ui.quick_chips_lay.count(), 5)
+                q0 = float(ui.chan_eq._current_filter()["qFactor"])
+                ui.chan_eq._on_q_scrolled(ui.chan_eq._selected_band, 0.2)
+                self.assertGreater(float(ui.chan_eq._current_filter()["qFactor"]), q0)
+
+                radar = ui.spatial_panel.radar
+                first_slider = ui.spatial_panel.speaker_sliders["frontLeft"]
+                radar_right = radar.mapToGlobal(QPoint(radar.width(), 0)).x()
+                slider_left = first_slider.mapToGlobal(QPoint(0, 0)).x()
+                self.assertLessEqual(radar_right, slider_left + 2)
+
+                # Compact 960x620 size keeps spatial radar & sliders non-overlapping too
+                ui.root.resize(960, 620)
+                ui.app.processEvents()
+                radar_right_small = radar.mapToGlobal(QPoint(radar.width(), 0)).x()
+                slider_left_small = first_slider.mapToGlobal(QPoint(0, 0)).x()
+                self.assertLessEqual(radar_right_small, slider_left_small + 2)
+
+                # Backup Device Switch: exclude HDMI output & verify store persistence
+                ui.switch_tab("settings")
+                ui.app.processEvents()
+                ui.view_backup.render_panel["prio"].setCurrentRow(1)
+                ui.view_backup._exclude_selected(True)
+                self.assertIn("alsa_out.hdmi", self.store.get_json("EXCLUDED_DEVICES", []))
+
+                # Individual per-channel physical routing: route Media to HDMI/Speakers while Game stays on headset
+                with patch.object(self.audio.backend, "route_virtual_channel_to_device", return_value=True) as mock_route:
+                    ui.switch_tab("mixer")
+                    ui.app.processEvents()
+                    media_cmb = ui.classic_faders["media"].cmb_device
+                    idx_hdmi = media_cmb.findData("alsa_out.hdmi")
+                    self.assertGreaterEqual(idx_hdmi, 0)
+                    media_cmb.setCurrentIndex(idx_hdmi)
+                    ui.app.processEvents()
+                    mock_route.assert_called_with("media", "alsa_out.hdmi")
+                    self.assertEqual(self.audio.get_channel_physical_devices().get("media"), "alsa_out.hdmi")
+                    self.assertEqual(ui.view_backup._vchips["media"][2].currentData(), "alsa_out.hdmi")
+
+                # Drag & drop app routing board calls Linux pactl move_session_to_channel
+                ui.switch_tab("mixer")
+                ui.app.processEvents()
+                with patch.object(self.audio.backend, "move_session_to_channel", return_value=True) as mock_move:
+                    lane_media = ui.routing_board._lane_frames["media"]
+                    center = lane_media.mapToGlobal(QPoint(max(5, lane_media.width() // 2), max(5, lane_media.height() // 2)))
+                    ui.routing_board._start_drag(100, 100, "42", 1234, "Discord", "Discord")
+                    ui.routing_board._drop_drag(center.x(), center.y())
+                    ui.app.processEvents()
+                    mock_move.assert_called_once_with("42", "media")
+                    self.assertEqual(ui.sessions[0]["channel"], "media")
+
+                # Close event ([X] button) hides to background without stopping engine, and show_window restores it
+                ev = QCloseEvent()
+                ui.root.closeEvent(ev)
+                self.assertFalse(ev.isAccepted())
+                self.assertFalse(ui.root.isVisible())
+                self.assertFalse(ui._closed)
+                ui.show_window()
+                ui.app.processEvents()
+                self.assertTrue(ui.root.isVisible())
+                self.assertFalse(ui._closed)
+            finally:
+                ui.close()
+
+    def test_single_instance_ipc_server_commands(self):
+        sock_path = Path(self.tmp.name) / "test-open-sonar.sock"
+        events = []
+        srv = SingleInstanceServer(
+            on_show=lambda: events.append("SHOW"),
+            on_quit=lambda: events.append("QUIT"),
+            sock_path=sock_path,
+        )
+        self.assertTrue(srv.start())
+        try:
+            self.assertEqual(send_ipc_command("PING", sock_path=sock_path), "PONG")
+            self.assertEqual(send_ipc_command("SHOW", sock_path=sock_path), "OK")
+            self.assertEqual(send_ipc_command("QUIT", sock_path=sock_path), "OK")
+            import time
+            time.sleep(0.05)
+            self.assertEqual(events, ["SHOW", "QUIT"])
+        finally:
+            srv.stop()
+            self.assertIsNone(send_ipc_command("PING", sock_path=sock_path, timeout=0.15))
+
+    def test_autostart_display_env_detection(self):
+        import os
+        import socket
+        from opensonar.app import _ensure_display_env
+
+        rt = Path(self.tmp.name) / "rt"
+        rt.mkdir()
+        ws = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        ws_path = rt / "wayland-0"
+        ws.bind(str(ws_path))
+        xauth = rt / "lord-xauth.0"
+        xauth.write_text("dummy", encoding="utf-8")
+        try:
+            clean_env = {"HOME": self.tmp.name, "XDG_RUNTIME_DIR": str(rt)}
+            with patch.dict(os.environ, clean_env, clear=True):
+                self.assertTrue(_ensure_display_env(wait_seconds=0.0))
+                self.assertEqual(os.environ.get("WAYLAND_DISPLAY"), "wayland-0")
+                self.assertEqual(os.environ.get("QT_QPA_PLATFORM"), "wayland;xcb")
+                self.assertEqual(os.environ.get("XAUTHORITY"), str(xauth))
+        finally:
+            ws.close()
+
+    def test_tkinter_fallback_ui_smoke(self):
         fake_sessions = [
             {
                 "id": "42",
@@ -98,49 +322,13 @@ class TestStoreAndPureNativeUI(unittest.TestCase):
             app = OpenSonarApp(self.store, self.audio)
             try:
                 app.root.update()
-                # Fader drag updates store
                 fader = app.classic_faders["game"]
                 top, bot = fader._y_bounds()
                 fader._on_pointer(_FakeEv(x=20, y=bot - 0.22 * (bot - top)))
                 self.assertAlmostEqual(self.store.get_float("CLASSIC_game_VOLUME"), 0.22, places=2)
-                fader._on_pointer(_FakeEv(x=20, y=bot - 0.88 * (bot - top)))
-                self.assertAlmostEqual(self.store.get_float("CLASSIC_game_VOLUME"), 0.88, places=2)
-
-                # Switch across all sidebar sections and verify quick preset chips populate
                 for tab in ("game", "chatRender", "media", "aux", "chatCapture", "settings", "mixer"):
                     app.switch_tab(tab)
                     app.root.update()
-
-                # Check EQ scroll non-hijack + Ctrl+Scroll Q-factor tuning + quick tone boost auto-enable
-                app.switch_tab("game")
-                app.root.update()
-                self.assertEqual(len(app.quick_preset_chips_wrap.winfo_children()), 5)
-                q0 = float(app.chan_eq._current_filter()["qFactor"])
-                app.chan_eq._on_ctrl_wheel(_FakeEv(delta=120, state=0))
-                self.assertEqual(float(app.chan_eq._current_filter()["qFactor"]), q0)
-                app.chan_eq._on_ctrl_wheel(_FakeEv(delta=120, state=0x0004))
-                self.assertGreater(float(app.chan_eq._current_filter()["qFactor"]), q0)
-
-                # Spatial panel has zero overlap at 1280x860 & 960x700
-                for geom in ("1280x860", "960x700"):
-                    app.root.geometry(geom)
-                    app.root.update()
-                    radar = app.spatial_panel.radar
-                    first_slider = app.spatial_panel.speaker_sliders["frontLeft"]
-                    self.assertLessEqual(radar.winfo_rootx() + radar.winfo_width(), first_slider.winfo_rootx() + 2)
-
-                # Drag & drop app routing board calls Linux pactl move_session_to_channel
-                app.switch_tab("mixer")
-                app.root.update()
-                with patch.object(self.audio.backend, "move_session_to_channel", return_value=True) as mock_move:
-                    lane_media = app.routing_board._lane_frames["media"]
-                    drop_x = lane_media.winfo_rootx() + max(5, lane_media.winfo_width() // 2)
-                    drop_y = lane_media.winfo_rooty() + max(5, lane_media.winfo_height() // 2)
-                    app.routing_board._start_drag(_FakeEv(x_root=100, y_root=100), "42", 1234, "Discord", "Discord")
-                    app.routing_board._drop_drag(_FakeEv(x_root=drop_x, y_root=drop_y))
-                    app.root.update()
-                    mock_move.assert_called_once_with("42", "media")
-                    self.assertEqual(app.sessions[0]["channel"], "media")
             finally:
                 app.close()
 

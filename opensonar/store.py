@@ -127,6 +127,7 @@ class SonarStore:
                 "SELECTED_STREAM_OUTPUT_DEVICE": "",
                 "VIRTUAL_BRIDGE_AUTOSTART": "true",
                 "VIRTUAL_BINDINGS": json.dumps({}),
+                "CHANNEL_PHYSICAL_DEVICES": json.dumps({}),
                 "FALLBACK_DEVICES_RENDER": "[]",
                 "FALLBACK_DEVICES_CAPTURE": "[]",
                 "EXCLUDED_DEVICES": "[]",

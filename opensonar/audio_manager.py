@@ -68,13 +68,21 @@ class AudioManager:
         self._meter_listeners: list[Callable[[dict[str, Any]], None]] = []
 
         self._stop_event = threading.Event()
+        self._vol_event = threading.Event()
+        self._vol_lock = threading.Lock()
+        self._vol_pending_kv: dict[str, str] = {}
+        self._vol_pending_sessions: dict[str, float] = {}
+        self._vol_apply_needed = False
         self._fallback_thread = threading.Thread(target=self._fallback_loop, daemon=True)
+        self._vol_thread = threading.Thread(target=self._volume_worker_loop, daemon=True)
 
         self.sync_dsps_from_store()
         self._fallback_thread.start()
+        self._vol_thread.start()
 
     def shutdown(self) -> None:
         self._stop_event.set()
+        self._vol_event.set()
         self.stop_virtual_bridge()
         self.stop_sample()
         self.stop_mic_test()
@@ -140,9 +148,48 @@ class AudioManager:
         return float(classic["master"]["volume"]) * float(ch["volume"]) * cm_scale
 
     def apply_os_volumes(self) -> None:
-        for role in PLAYBACK_ROLES:
+        for role in ALL_ROLES:
             g = self._effective_channel_gain(role.value)
             self.backend.apply_channel_volume(role.value, g, g <= 1e-4)
+
+    def queue_channel_volume(self, kv_updates: dict[str, str]) -> None:
+        """Coalesce rapid UI slider drags onto a background worker so GUI stays 60fps."""
+        with self._vol_lock:
+            self._vol_pending_kv.update(kv_updates)
+            self._vol_apply_needed = True
+        self._vol_event.set()
+
+    def queue_session_volume(self, sid: str, vol: float) -> None:
+        """Coalesce rapid per-app volume slider drags onto a background worker."""
+        with self._vol_lock:
+            self._vol_pending_sessions[str(sid)] = float(vol)
+        self._vol_event.set()
+
+    def _volume_worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self._vol_event.wait()
+            if self._stop_event.is_set():
+                break
+            # Brief coalesce window (25ms) to batch fast mouse drag events cleanly
+            if self._stop_event.wait(0.025):
+                break
+            self._vol_event.clear()
+            with self._vol_lock:
+                kvs = dict(self._vol_pending_kv)
+                self._vol_pending_kv.clear()
+                sess = dict(self._vol_pending_sessions)
+                self._vol_pending_sessions.clear()
+                do_apply = self._vol_apply_needed
+                self._vol_apply_needed = False
+            try:
+                for k, v in kvs.items():
+                    self.store.set_kv(k, v)
+                if do_apply:
+                    self.apply_os_volumes()
+                for sid, vol in sess.items():
+                    self.backend.set_session_volume(sid, volume=vol)
+            except Exception as exc:
+                logger.debug("Async volume apply error: %s", exc)
 
     def _resolve_sd_output_index(self) -> int | None:
         if not _HAS_SD:
@@ -184,19 +231,73 @@ class AudioManager:
         except Exception:
             return None
 
+    def _default_physical_device(self, flow: str) -> str | None:
+        key = "SELECTED_CAPTURE_DEVICE" if flow == "capture" else "SELECTED_OUTPUT_DEVICE"
+        saved = self.store.get_kv(key, "")
+        if saved:
+            return saved
+        devs = self.backend.list_devices(include_virtual=False)
+        for d in devs:
+            if d.data_flow == flow and d.is_default and not d.id.startswith("lordos_voice_"):
+                return d.id
+        for d in devs:
+            if d.data_flow == flow and not d.id.startswith("lordos_voice_"):
+                return d.id
+        return None
+
+    def get_channel_physical_devices(self) -> dict[str, str]:
+        raw = self.store.get_json("CHANNEL_PHYSICAL_DEVICES", {})
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def get_effective_channel_target(self, role: str) -> str | None:
+        custom = self.get_channel_physical_devices().get(role, "")
+        if custom:
+            return custom
+        flow = "capture" if role == VirtualAudioDevice.CHAT_CAPTURE.value else "render"
+        return self._default_physical_device(flow)
+
+    def set_channel_target_device(self, role: str, device_id: str) -> dict[str, Any]:
+        """Set or clear ('' = follow Master) physical output/input device for an individual virtual channel."""
+        mapping = self.get_channel_physical_devices()
+        clean_id = str(device_id or "").strip()
+        if clean_id:
+            mapping[role] = clean_id
+        else:
+            mapping.pop(role, None)
+        self.store.set_kv("CHANNEL_PHYSICAL_DEVICES", mapping)
+        eff = self.get_effective_channel_target(role)
+        if eff:
+            self.backend.route_virtual_channel_to_device(role, eff)
+        return self.get_virtual_status()
+
     def get_virtual_status(self) -> dict[str, Any]:
         bindings = self.store.get_json("VIRTUAL_BINDINGS", {})
         info = self.backend.discover_virtual_channels(bindings)
+        custom_map = self.get_channel_physical_devices()
+        default_out = self._default_physical_device("render") or ""
+        default_in = self._default_physical_device("capture") or ""
+        for rk, ch in info.get("channels", {}).items():
+            custom = custom_map.get(rk, "")
+            fallback = default_in if rk == VirtualAudioDevice.CHAT_CAPTURE.value else default_out
+            ch["customTarget"] = custom
+            ch["targetDevice"] = custom or fallback
         info["bridgeActive"] = self._bridge_active
         info["bridgeError"] = self._bridge_error
         info["bindings"] = bindings
+        info["channelTargets"] = custom_map
         return info
 
     def start_virtual_bridge(self) -> dict[str, Any]:
         """Create Linux PipeWire / PulseAudio virtual sinks & mic and activate OS volume sync."""
         self.stop_virtual_bridge()
         self._bridge_error = ""
-        res = self.backend.setup_virtual_routing(self.store.get_kv("SELECTED_OUTPUT_DEVICE", "") or None)
+        target_out = self._default_physical_device("render")
+        target_in = self._default_physical_device("capture")
+        channel_targets = self.get_channel_physical_devices()
+
+        res = self.backend.setup_virtual_routing(
+            target_out, target_source=target_in, channel_targets=channel_targets
+        )
         self._bridge_active = bool(res.get("supported"))
         if not self._bridge_active:
             self._bridge_error = str(res.get("reason") or "PipeWire/PulseAudio virtual sinks unavailable")
@@ -286,10 +387,9 @@ class AudioManager:
             self._sample_stream = None
             self._sample_id = None
             self._sample_buf = None
-            if not self._bridge_active:
-                for r in ALL_ROLES:
-                    self._meters[r.value] = 0.0
-                self._meters["master"] = 0.0
+            for r in ALL_ROLES:
+                self._meters[r.value] = 0.0
+            self._meters["master"] = 0.0
         if stream is not None:
             try:
                 stream.stop()
@@ -476,6 +576,16 @@ class AudioManager:
                         chosen = next((d.id for d in devices if d.data_flow == "capture" and d.id in cap_ids), "")
                     if chosen:
                         self.store.set_kv("SELECTED_CAPTURE_DEVICE", chosen)
+
+                custom_map = self.get_channel_physical_devices()
+                for rk, dev_id in list(custom_map.items()):
+                    valid_ids = cap_ids if rk == VirtualAudioDevice.CHAT_CAPTURE.value else render_ids
+                    if dev_id and dev_id not in valid_ids:
+                        custom_map.pop(rk, None)
+                        self.store.set_kv("CHANNEL_PHYSICAL_DEVICES", custom_map)
+                        eff = self.get_effective_channel_target(rk)
+                        if eff:
+                            self.backend.route_virtual_channel_to_device(rk, eff)
             except Exception as exc:
                 logger.debug("Fallback poll error: %s", exc)
 
