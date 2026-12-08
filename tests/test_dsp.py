@@ -108,6 +108,93 @@ class TestDSP(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(out)))
         self.assertLess(float(np.sqrt(np.mean(out * out))), float(np.sqrt(np.mean(noise * noise))))
 
+    def test_eq_tone_smart_volume_and_spatial_have_measurable_effects(self):
+        fs = 48000.0
+        t = np.arange(4096) / fs
+        # Multi-tone stereo test signal: 80 Hz + 2800 Hz + 8000 Hz, panned slightly left
+        sig_l = 0.08 * np.sin(2 * np.pi * 80 * t) + 0.08 * np.sin(2 * np.pi * 2800 * t) + 0.08 * np.sin(2 * np.pi * 8000 * t)
+        sig_r = 0.08 * np.sin(2 * np.pi * 80 * t) + 0.03 * np.sin(2 * np.pi * 2800 * t) + 0.03 * np.sin(2 * np.pi * 8000 * t)
+        stereo = np.column_stack([sig_l, sig_r]).astype(np.float32)
+
+        def _band_mag(arr, hz):
+            tail = arr[1024:, 0]
+            spec = np.abs(np.fft.rfft(tail))
+            freqs = np.fft.rfftfreq(len(tail), 1.0 / fs)
+            idx = int(np.argmin(np.abs(freqs - hz)))
+            return float(spec[idx])
+
+        # Flat baseline
+        proc_flat = dsp.RenderDSPProcessor(fs)
+        proc_flat.update_config(default_render_config())
+        out_flat = proc_flat.process(stereo)
+
+        # 1. Parametric EQ boosts 2800 Hz when filter6 is boosted +10 dB
+        cfg_eq = default_render_config()
+        cfg_eq["parametricEQ"]["filter6"]["frequency"] = 2800.0
+        cfg_eq["parametricEQ"]["filter6"]["gain"] = 10.0
+        proc_eq = dsp.RenderDSPProcessor(fs)
+        proc_eq.update_config(cfg_eq)
+        out_eq = proc_eq.process(stereo)
+        self.assertGreater(_band_mag(out_eq, 2800.0), _band_mag(out_flat, 2800.0) * 2.0)
+
+        # 2. Tone Enhancers: Bass (80 Hz), Voice Clarity (2800 Hz), Treble (8000 Hz)
+        cfg_tone = default_render_config()
+        cfg_tone["bassBoostState"] = {"enabled": True, "value": 9.0}
+        cfg_tone["voiceClarityState"] = {"enabled": True, "value": 9.0}
+        cfg_tone["trebleBoostState"] = {"enabled": True, "value": 9.0}
+        proc_tone = dsp.RenderDSPProcessor(fs)
+        proc_tone.update_config(cfg_tone)
+        out_tone = proc_tone.process(stereo)
+        self.assertGreater(_band_mag(out_tone, 80.0), _band_mag(out_flat, 80.0) * 1.8)
+        self.assertGreater(_band_mag(out_tone, 2800.0), _band_mag(out_flat, 2800.0) * 1.8)
+        self.assertGreater(_band_mag(out_tone, 8000.0), _band_mag(out_flat, 8000.0) * 1.8)
+
+        # 3. Smart Volume Soft (-27 dB) vs Extreme (-9 dB), plus Output Gain stays active
+        cfg_sv_soft = default_render_config()
+        cfg_sv_soft["smartVolume"] = {"enabled": True, "volumeLevel": 0.0, "loudness": "soft"}
+        proc_soft = dsp.RenderDSPProcessor(fs)
+        proc_soft.update_config(cfg_sv_soft)
+        for _ in range(8):
+            out_soft = proc_soft.process(stereo)
+
+        cfg_sv_ext = default_render_config()
+        cfg_sv_ext["smartVolume"] = {"enabled": True, "volumeLevel": 0.0, "loudness": "extreme"}
+        proc_ext = dsp.RenderDSPProcessor(fs)
+        proc_ext.update_config(cfg_sv_ext)
+        for _ in range(8):
+            out_ext = proc_ext.process(stereo)
+        self.assertGreater(float(np.sqrt(np.mean(out_ext * out_ext))), float(np.sqrt(np.mean(out_soft * out_soft))) * 2.0)
+
+        cfg_sv_gain = default_render_config()
+        cfg_sv_gain["smartVolume"] = {"enabled": True, "volumeLevel": 0.0, "loudness": "soft"}
+        cfg_sv_gain["generalGain"] = 6.0
+        proc_gain = dsp.RenderDSPProcessor(fs)
+        proc_gain.update_config(cfg_sv_gain)
+        for _ in range(8):
+            out_gain = proc_gain.process(stereo)
+        self.assertGreater(float(np.sqrt(np.mean(out_gain * out_gain))), float(np.sqrt(np.mean(out_soft * out_soft))) * 1.5)
+
+        # 4. Spatial Audio: reverb tail after impulse & LFE subWoofer boost & sideLeft/sideRight balance
+        impulse = np.zeros((2048, 2), dtype=np.float32)
+        impulse[0, 0] = 0.8
+        proc_sp_off = dsp.RenderDSPProcessor(fs)
+        proc_sp_off.update_config(default_render_config())
+        out_sp_off = proc_sp_off.process(impulse)
+
+        cfg_sp = default_render_config()
+        cfg_sp["virtualSurroundState"] = True
+        cfg_sp["reverbGainDB"] = -3.0
+        cfg_sp["virtualSurroundChannels"]["subWoofer"]["gain"] = 9.0
+        cfg_sp["virtualSurroundChannels"]["sideLeft"]["gain"] = 9.0
+        cfg_sp["virtualSurroundChannels"]["sideRight"]["gain"] = -9.0
+        proc_sp = dsp.RenderDSPProcessor(fs)
+        proc_sp.update_config(cfg_sp)
+        out_sp = proc_sp.process(impulse)
+        self.assertAlmostEqual(float(np.sqrt(np.mean(out_sp_off[1400:] ** 2))), 0.0, places=5)
+        self.assertGreater(float(np.sqrt(np.mean(out_sp[1400:] ** 2))), 0.0005)
+        out_sp_stereo = proc_sp.process(stereo)
+        self.assertGreater(_band_mag(out_sp_stereo, 80.0), _band_mag(out_flat, 80.0) * 1.2)
+
 
 if __name__ == "__main__":
     unittest.main()

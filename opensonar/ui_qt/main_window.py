@@ -245,6 +245,7 @@ class OpenSonarQtApp:
         self._session_timer.timeout.connect(self._auto_poll_sessions)
 
         self._suppress_ui = False
+        self._pending_save_role: str | None = None
         self._sample_playing: str | None = None
         self._sample_role: str = VirtualAudioDevice.GAME.value
         self._sample_bypass = False
@@ -958,6 +959,8 @@ class OpenSonarQtApp:
 
     # ------------------------------------------------------------------ Navigation & State Sync
     def switch_tab(self, tab_key: str) -> None:
+        if self._save_timer.isActive():
+            self._flush_config_save()
         self.active_tab = tab_key
         for key, (btn, underline, accent) in self._tab_btns.items():
             active = key == tab_key
@@ -1354,6 +1357,7 @@ class OpenSonarQtApp:
     def _schedule_config_save(self) -> None:
         if self._suppress_ui:
             return
+        self._pending_save_role = self.active_role
         row = self._current_cfg_row()
         if self.active_role == VirtualAudioDevice.CHAT_CAPTURE.value:
             self.audio.capture_dsp.update_config(row["data"])
@@ -1364,15 +1368,21 @@ class OpenSonarQtApp:
     def _flush_config_save(self) -> None:
         if self._save_timer.isActive():
             self._save_timer.stop()
-        row = self._current_cfg_row()
+        role = self._pending_save_role or self.active_role
+        self._pending_save_role = None
+        row = self.selected_configs.get(role)
+        if not row:
+            return
         updated = self.store.update_config(row["id"], row["data"])
         if updated:
-            self.selected_configs[self.active_role] = updated
+            self.selected_configs[role] = updated
 
     def _set_cfg_val(self, key: str, val: float) -> None:
         if self._suppress_ui:
             return
         self._current_cfg_row()["data"][key] = round(float(val), 2)
+        if key == "generalGain":
+            self.chan_eq.redraw()
         self._schedule_config_save()
 
     def _on_chan_global_toggle(self, enabled: bool) -> None:
@@ -1466,6 +1476,8 @@ class OpenSonarQtApp:
 
     # ------------------------------------------------------------------ Presets & Export
     def _activate_preset_id(self, cid: str) -> None:
+        if self._save_timer.isActive():
+            self._flush_config_save()
         role = self.active_role
         row = self.store.select_config(cid)
         if row:
@@ -1518,6 +1530,8 @@ class OpenSonarQtApp:
             self.render_channel_view()
 
     def _save_preset_copy(self) -> None:
+        if self._save_timer.isActive():
+            self._flush_config_save()
         row = self._current_cfg_row()
         name = ask_dark_text(self.root, "Save Custom Preset", "Preset name:", f"{row['name']} (Custom)")
         if not name:
@@ -1532,6 +1546,8 @@ class OpenSonarQtApp:
         self.show_toast(f"Saved preset: {created['name']}")
 
     def _export_preset(self) -> None:
+        if self._save_timer.isActive():
+            self._flush_config_save()
         row = self._current_cfg_row()
         path, _ = QFileDialog.getSaveFileName(self.root, "Export Sonar Preset", f"{row['name']}.json", "JSON preset (*.json)")
         if path:

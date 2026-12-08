@@ -13,6 +13,7 @@ Implements:
 
 from __future__ import annotations
 
+import copy
 import math
 import threading
 from typing import Any
@@ -264,27 +265,36 @@ def chatmix_gains(balance: float) -> tuple[float, float]:
 
 
 class SchroederReverb:
-    """Lightweight stereo Schroeder reverb (4 parallel comb + 2 all-pass) for Spatial Audio."""
+    """Lightweight stereo Schroeder reverb (4 parallel damped combs + pre-delay + Haas decorrelation)."""
 
     def __init__(self, fs: float = 48000.0) -> None:
         scale = fs / 48000.0
-        comb_delays = [int(d * scale) for d in (1557, 1617, 1491, 1422)]
-        ap_delays = [int(d * scale) for d in (225, 556)]
+        comb_delays = [max(64, int(d * scale)) for d in (1557, 1617, 1491, 1422)]
         self.comb_bufs = [np.zeros((d, 2), dtype=np.float64) for d in comb_delays]
         self.comb_idx = [0] * len(comb_delays)
         self.comb_lp = [np.zeros(2, dtype=np.float64) for _ in comb_delays]
-        self.ap_bufs = [np.zeros((d, 2), dtype=np.float64) for d in ap_delays]
-        self.ap_idx = [0] * len(ap_delays)
+        self._decorr_len = max(8, int(19 * scale))
+        self._decorr_buf = np.zeros(self._decorr_len, dtype=np.float64)
+
+    def reset(self) -> None:
+        for buf in self.comb_bufs:
+            buf.fill(0.0)
+        self.comb_idx = [0] * len(self.comb_bufs)
+        for lp in self.comb_lp:
+            lp.fill(0.0)
+        self._decorr_buf.fill(0.0)
 
     def process(self, x: np.ndarray, wet_db: float) -> np.ndarray:
         n = x.shape[0]
+        if n == 0:
+            return x
         wet_gain = 10.0 ** (clamp(wet_db, -24.0, 0.0) / 20.0) * 0.35
         mono_in = np.mean(x, axis=1, keepdims=True)
         stereo_feed = np.hstack([mono_in, mono_in])
         acc = np.zeros((n, 2), dtype=np.float64)
 
-        fb = 0.78
-        damp = 0.25
+        fb = 0.76
+        damp = 0.32
         for c_i, buf in enumerate(self.comb_bufs):
             blen = buf.shape[0]
             idx = self.comb_idx[c_i]
@@ -310,8 +320,17 @@ class SchroederReverb:
                 self.comb_lp[c_i] = lp
             acc += out_c * 0.25
 
-        # Slight stereo decorrelation
-        acc[:, 1] = np.roll(acc[:, 1], 19)
+        # Stateful stereo decorrelation across block boundaries (zero click)
+        dlen = self._decorr_len
+        r_col = acc[:, 1]
+        if n >= dlen:
+            r_delayed = np.concatenate([self._decorr_buf, r_col[:-dlen]])
+            self._decorr_buf[:] = r_col[-dlen:]
+        else:
+            r_delayed = self._decorr_buf[:n].copy()
+            self._decorr_buf[:-n] = self._decorr_buf[n:]
+            self._decorr_buf[-n:] = r_col
+        acc[:, 1] = r_delayed
         return x + acc * wet_gain
 
 
@@ -325,16 +344,40 @@ class RenderDSPProcessor:
         self._sos = np.zeros((0, 6), dtype=np.float64)
         self._zi = np.zeros((0, 2, 2), dtype=np.float64)
         self._env_rms = 0.05
+        self._sv_gain = 1.0
         self._reverb = SchroederReverb(self.fs)
-        self._crossfeed_buf = np.zeros(int(0.0007 * self.fs) + 8, dtype=np.float64)
+
+        self._itd_delay = max(1, int(0.00035 * self.fs))
+        self._crossfeed_l = np.zeros(self._itd_delay, dtype=np.float64)
+        self._crossfeed_r = np.zeros(self._itd_delay, dtype=np.float64)
+
+        self._surr_delay = max(4, int(0.0045 * self.fs))
+        self._surr_buf_l = np.zeros(self._surr_delay, dtype=np.float64)
+        self._surr_buf_r = np.zeros(self._surr_delay, dtype=np.float64)
+
+        self._lfe_sos = design_biquad_sos(FilterType.LOW_PASS.value, 110.0, 0.707, 0.0, self.fs)[None, :]
+        self._lfe_zi = np.zeros((1, 2, 1), dtype=np.float64)
+
+    def reset_state(self) -> None:
+        with self._lock:
+            self._zi.fill(0.0)
+            self._env_rms = 0.05
+            self._sv_gain = 1.0
+            self._reverb.reset()
+            self._crossfeed_l.fill(0.0)
+            self._crossfeed_r.fill(0.0)
+            self._surr_buf_l.fill(0.0)
+            self._surr_buf_r.fill(0.0)
+            self._lfe_zi.fill(0.0)
 
     def update_config(self, config: dict[str, Any]) -> None:
-        sos = build_channel_sos(config, self.fs, is_capture=False)
+        cfg_copy = copy.deepcopy(config)
+        sos = build_channel_sos(cfg_copy, self.fs, is_capture=False)
         with self._lock:
-            self._config = config
-            if sos.shape != self._sos.shape or not np.allclose(sos, self._sos):
-                self._sos = sos
+            self._config = cfg_copy
+            if sos.shape[0] != self._zi.shape[0]:
                 self._zi = np.zeros((sos.shape[0], 2, 2), dtype=np.float64)
+            self._sos = sos
 
     def process(self, audio: np.ndarray, gain_scale: float = 1.0) -> np.ndarray:
         if audio.ndim == 1:
@@ -355,31 +398,51 @@ class RenderDSPProcessor:
         if not cfg or not cfg.get("globalEnableState", True):
             return np.clip(x * gain_scale, -1.0, 1.0).astype(np.float32)
 
-        # 1. Cascaded 10-band Parametric EQ + Bass/Treble/Voice Clarity
+        # 1. Cascaded 10-band Parametric EQ + Tone Enhancers (Bass/Voice Clarity/Treble)
         if sos.shape[0] > 0:
             x, new_zi = _apply_sos_df2t(sos, x, zi)
             with self._lock:
                 if self._zi.shape == new_zi.shape:
                     self._zi = new_zi
 
-        # 2. General Gain (dB)
-        gen_db = float(cfg.get("generalGain", 0.0))
-        if abs(gen_db) > 1e-3:
-            x *= 10.0 ** (gen_db / 20.0)
-
-        # 3. Smart Volume (AGC + Soft/Balanced/Extreme target loudness compression)
+        # 2. Smart Volume (AGC + Soft/Balanced/Extreme target loudness compression + Trim)
         sv = cfg.get("smartVolume", {})
         if sv.get("enabled"):
+            n_frames = x.shape[0]
+            dt = n_frames / max(self.fs, 1.0)
             loud = sv.get("loudness", "balanced")
             target_db = LOUDNESS_TARGET_DB.get(loud, -18.0)
             target_rms = 10.0 ** (target_db / 20.0)
             block_rms = float(np.sqrt(np.mean(x * x) + 1e-12))
-            self._env_rms = 0.88 * self._env_rms + 0.12 * block_rms
-            desired_gain = clamp(target_rms / max(self._env_rms, 1e-4), 0.25, 4.0)
-            trim_gain = 10.0 ** (float(sv.get("volumeLevel", 0.0)) / 20.0)
-            x *= desired_gain * trim_gain
 
-        # 4. Virtual Surround 7.1 Spatializer + Schroeder Reverb (for stereo inputs)
+            att_a = 1.0 - math.exp(-dt / 0.030)
+            rel_a = 1.0 - math.exp(-dt / 0.350)
+            alpha = att_a if block_rms > self._env_rms else rel_a
+            self._env_rms = (1.0 - alpha) * self._env_rms + alpha * block_rms
+
+            trim_gain = 10.0 ** (float(sv.get("volumeLevel", 0.0)) / 20.0)
+            if block_rms < 0.0015:
+                # Relax gently toward unity in silence so noise isn't blasted when audio resumes
+                target_sv = trim_gain
+            else:
+                agc = clamp(target_rms / max(self._env_rms, 1e-4), 0.25, 4.0)
+                target_sv = agc * trim_gain
+
+            g_alpha = 1.0 - math.exp(-dt / 0.045)
+            prev_g = self._sv_gain
+            next_g = (1.0 - g_alpha) * prev_g + g_alpha * target_sv
+            self._sv_gain = next_g
+            ramp = np.linspace(prev_g, next_g, n_frames, dtype=np.float64)[:, None]
+            x *= ramp
+        else:
+            self._sv_gain = 1.0
+
+        # 3. Output Gain (General Gain in dB, post-Smart-Volume so Output Gain always takes effect)
+        gen_db = float(cfg.get("generalGain", 0.0))
+        if abs(gen_db) > 1e-3:
+            x *= 10.0 ** (gen_db / 20.0)
+
+        # 4. Virtual Surround 7.1 Spatializer + Schroeder Reverb
         if cfg.get("virtualSurroundState"):
             if audio.ndim == 2 and audio.shape[1] >= 8:
                 x = self._reverb.process(x, float(cfg.get("reverbGainDB", -6.0)))
@@ -387,7 +450,8 @@ class RenderDSPProcessor:
                 x = self._apply_virtual_surround(x, cfg)
 
         x *= gain_scale
-        if np.max(np.abs(x)) > 1.0:
+        peak = float(np.max(np.abs(x))) if x.size else 0.0
+        if peak > 0.98:
             return np.tanh(x * 0.95).astype(np.float32)
         return x.astype(np.float32)
 
@@ -426,33 +490,82 @@ class RenderDSPProcessor:
         )
         return np.column_stack([left, right]) * 0.68
 
+    @staticmethod
+    def _delay_1d(sig: np.ndarray, buf: np.ndarray) -> np.ndarray:
+        n = sig.shape[0]
+        d = buf.shape[0]
+        if n == 0 or d == 0:
+            return sig
+        if n >= d:
+            out = np.concatenate([buf, sig[:-d]])
+            buf[:] = sig[-d:]
+        else:
+            out = buf[:n].copy()
+            buf[:-n] = buf[n:]
+            buf[-n:] = sig
+        return out
+
     def _apply_virtual_surround(self, x: np.ndarray, cfg: dict[str, Any]) -> np.ndarray:
         channels = cfg.get("virtualSurroundChannels", {})
-        fl_g = 10.0 ** (float(channels.get("frontLeft", {}).get("gain", 0.0)) / 20.0)
-        fr_g = 10.0 ** (float(channels.get("frontRight", {}).get("gain", 0.0)) / 20.0)
-        c_g = 10.0 ** (float(channels.get("center", {}).get("gain", 0.0)) / 20.0)
-        side_g = 0.5 * (
-            10.0 ** (float(channels.get("sideLeft", {}).get("gain", 0.0)) / 20.0)
-            + 10.0 ** (float(channels.get("sideRight", {}).get("gain", 0.0)) / 20.0)
-        )
-        rear_g = 0.5 * (
-            10.0 ** (float(channels.get("rearLeft", {}).get("gain", 0.0)) / 20.0)
-            + 10.0 ** (float(channels.get("rearRight", {}).get("gain", 0.0)) / 20.0)
-        )
 
-        # Mid/Side spatial decomposition + binaural ITD crossfeed
-        mid = 0.5 * (x[:, 0] + x[:, 1]) * c_g
-        side = 0.5 * (x[:, 0] - x[:, 1]) * (0.6 * side_g + 0.4 * rear_g)
-        width = 1.35 if cfg.get("formFactor") == FormFactor.HEADPHONES.value else 1.15
+        def _ch(k: str, def_pos: float) -> tuple[float, float]:
+            info = channels.get(k, {})
+            gain = 10.0 ** (float(info.get("gain", 0.0)) / 20.0)
+            pos = float(info.get("position", def_pos))
+            return gain, math.radians(pos)
 
-        left = mid + width * side * fl_g
-        right = mid - width * side * fr_g
+        fl_g, fl_a = _ch("frontLeft", 30.0)
+        fr_g, fr_a = _ch("frontRight", -30.0)
+        c_g, _c_a = _ch("center", 0.0)
+        lfe_g, _lfe_a = _ch("subWoofer", 0.0)
+        sl_g, sl_a = _ch("sideLeft", 90.0)
+        sr_g, sr_a = _ch("sideRight", -90.0)
+        rl_g, rl_a = _ch("rearLeft", 150.0)
+        rr_g, rr_a = _ch("rearRight", -150.0)
 
-        # Subtle ITD crossfeed (~0.35 ms) for out-of-head headphone imaging
-        if cfg.get("formFactor") == FormFactor.HEADPHONES.value:
-            delay = max(1, int(0.00035 * self.fs))
-            delayed_r = np.concatenate([np.zeros(delay), right[:-delay]]) if len(right) > delay else right
-            delayed_l = np.concatenate([np.zeros(delay), left[:-delay]]) if len(left) > delay else left
+        xl = x[:, 0]
+        xr = x[:, 1]
+
+        # Directional decomposition: correlated center, lateral front, and ambient surround beds
+        mid = 0.5 * (xl + xr)
+        diff_l = xl - 0.55 * xr
+        diff_r = xr - 0.55 * xl
+
+        # Stateful ~4.5 ms Haas-delayed surround bed driven by Side & Rear speaker gains + azimuths
+        surr_l_raw = self._delay_1d(diff_l, self._surr_buf_l)
+        surr_r_raw = self._delay_1d(diff_r, self._surr_buf_r)
+        is_hp = cfg.get("formFactor") == FormFactor.HEADPHONES.value
+        width = 1.40 if is_hp else 1.18
+
+        w_fl = 0.65 + 0.55 * abs(math.sin(fl_a))
+        w_fr = 0.65 + 0.55 * abs(math.sin(fr_a))
+        w_sl = 0.45 + 0.55 * abs(math.sin(sl_a))
+        w_sr = 0.45 + 0.55 * abs(math.sin(sr_a))
+        w_rl = 0.40 + 0.45 * abs(math.cos(rl_a))
+        w_rr = 0.40 + 0.45 * abs(math.cos(rr_a))
+
+        surr_l = (0.28 * sl_g * w_sl + 0.22 * rl_g * w_rl) * surr_l_raw
+        surr_r = (0.28 * sr_g * w_sr + 0.22 * rr_g * w_rr) * surr_r_raw
+
+        # LFE sub-bass shelf contribution (0 dB -> neutral; +/-12 dB boosts/cuts <110 Hz)
+        lfe_delta = lfe_g - 1.0
+        if abs(lfe_delta) > 1e-3:
+            lfe_out, new_lfe_zi = _apply_sos_df2t(self._lfe_sos, mid[:, None], self._lfe_zi)
+            self._lfe_zi = new_lfe_zi
+            lfe_add = lfe_delta * 0.65 * lfe_out[:, 0]
+        else:
+            lfe_add = 0.0
+
+        front_l = fl_g * (mid * (0.50 * c_g) + 0.55 * width * w_fl * (xl - mid))
+        front_r = fr_g * (mid * (0.50 * c_g) + 0.55 * width * w_fr * (xr - mid))
+
+        left = front_l + 0.35 * c_g * mid + surr_l - 0.14 * surr_r + lfe_add
+        right = front_r + 0.35 * c_g * mid + surr_r - 0.14 * surr_l + lfe_add
+
+        # Stateful binaural ITD crossfeed (~0.35 ms) for out-of-head headphone imaging
+        if is_hp:
+            delayed_r = self._delay_1d(right, self._crossfeed_r)
+            delayed_l = self._delay_1d(left, self._crossfeed_l)
             out = np.column_stack([left + 0.16 * delayed_r, right + 0.16 * delayed_l])
         else:
             out = np.column_stack([left, right])
@@ -476,12 +589,13 @@ class CaptureDSPProcessor:
         self._prev_rms = 0.01
 
     def update_config(self, config: dict[str, Any]) -> None:
-        sos = build_channel_sos(config, self.fs, is_capture=True)
+        cfg_copy = copy.deepcopy(config)
+        sos = build_channel_sos(cfg_copy, self.fs, is_capture=True)
         with self._lock:
-            self._config = config
-            if sos.shape != self._sos.shape or not np.allclose(sos, self._sos):
-                self._sos = sos
+            self._config = cfg_copy
+            if sos.shape[0] != self._zi.shape[0]:
                 self._zi = np.zeros((sos.shape[0], 2, 1), dtype=np.float64)
+            self._sos = sos
 
     def process(self, mono_or_stereo: np.ndarray, gain_scale: float = 1.0) -> np.ndarray:
         if mono_or_stereo.ndim > 1:
@@ -561,9 +675,15 @@ class CaptureDSPProcessor:
         mag = np.abs(spec)
         pwr = mag * mag
 
-        if self._noise_psd is None or self._noise_psd.shape != pwr.shape:
+        if self._noise_psd is None:
             self._noise_psd = pwr * 0.5
         else:
+            if self._noise_psd.shape != pwr.shape:
+                self._noise_psd = np.interp(
+                    np.linspace(0.0, 1.0, pwr.shape[0]),
+                    np.linspace(0.0, 1.0, self._noise_psd.shape[0]),
+                    self._noise_psd,
+                )
             # Track slower upwards, faster downwards (minimum tracking)
             up = pwr > self._noise_psd
             rate = np.where(up, 0.015, 0.12)

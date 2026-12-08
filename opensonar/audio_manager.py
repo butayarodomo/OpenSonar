@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import queue
 import threading
+import time
 from typing import Any, Callable
 
 import numpy as np
@@ -17,6 +19,7 @@ from .dsp import (
     compute_eq_curve,
 )
 from .models import ALL_ROLES, PLAYBACK_ROLES, VirtualAudioDevice, clamp
+from .pulse_dsp import PulseDSPBridge, PulseStreamHelper
 from .store import SonarStore
 
 try:
@@ -61,11 +64,22 @@ class AudioManager:
 
         self._bridge_active: bool = False
         self._bridge_error: str = ""
+        self._pre_fader_roles: set[str] = set()
+        self._dsp_managed_roles: set[str] = set()
+        self._meter_emit_ts: float = 0.0
 
         self._meters: dict[str, float] = {r.value: 0.0 for r in ALL_ROLES}
         self._meters["master"] = 0.0
         self._meters["micProcessed"] = 0.0
         self._meter_listeners: list[Callable[[dict[str, Any]], None]] = []
+
+        self._dsp_bridge = PulseDSPBridge(
+            self.render_dsps,
+            self.capture_dsp,
+            on_meter=self._on_dsp_meter,
+        )
+        self._pulse_audition = PulseStreamHelper()
+        self._mic_mon_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=8)
 
         self._stop_event = threading.Event()
         self._vol_event = threading.Event()
@@ -83,9 +97,21 @@ class AudioManager:
     def shutdown(self) -> None:
         self._stop_event.set()
         self._vol_event.set()
-        self.stop_virtual_bridge()
+        self.stop_virtual_bridge(restore_passthrough=True)
         self.stop_sample()
         self.stop_mic_test()
+        self._pulse_audition.shutdown()
+
+    def _on_dsp_meter(self, key: str, value: float) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._meters[key] = round(clamp(value, 0.0, 1.0), 4)
+            if key in self.render_dsps:
+                self._meters["master"] = max(self._meters.get(r.value, 0.0) for r in PLAYBACK_ROLES)
+            if now - self._meter_emit_ts < 0.04:
+                return
+            self._meter_emit_ts = now
+        self._emit_meters()
 
     def add_meter_listener(self, fn: Callable[[dict[str, Any]], None]) -> None:
         with self._lock:
@@ -150,6 +176,9 @@ class AudioManager:
     def apply_os_volumes(self) -> None:
         for role in ALL_ROLES:
             g = self._effective_channel_gain(role.value)
+            if role.value in self.render_dsps:
+                lin = 0.0 if g <= 1e-4 else (g ** 3)
+                self._dsp_bridge.set_channel_gain(role.value, lin)
             self.backend.apply_channel_volume(role.value, g, g <= 1e-4)
 
     def queue_channel_volume(self, kv_updates: dict[str, str]) -> None:
@@ -310,6 +339,14 @@ class AudioManager:
         self.store.set_kv("CHANNEL_PHYSICAL_DEVICES", mapping)
         eff = self.get_effective_channel_target(role)
         if eff:
+            if self._bridge_active and self._dsp_bridge.is_supported():
+                live_sinks, live_sources = self.backend.list_live_sink_and_source_names()
+                avail = live_sources if role == VirtualAudioDevice.CHAT_CAPTURE.value else live_sinks
+                pre = role in self._pre_fader_roles
+                if self._dsp_bridge.set_channel_target(role, eff, live_names=avail, pre_fader=pre):
+                    self._dsp_managed_roles.add(role)
+                    self.backend.clear_direct_bypass_links({role})
+                    return self.get_virtual_status()
             self.backend.route_virtual_channel_to_device(role, eff)
         return self.get_virtual_status()
 
@@ -328,11 +365,12 @@ class AudioManager:
         info["bridgeError"] = self._bridge_error
         info["bindings"] = bindings
         info["channelTargets"] = custom_map
+        info["dspActiveChannels"] = sorted(self._dsp_bridge.get_active_targets().keys())
         return info
 
     def start_virtual_bridge(self) -> dict[str, Any]:
-        """Create Linux PipeWire / PulseAudio virtual sinks & mic and activate OS volume sync."""
-        self.stop_virtual_bridge()
+        """Create Linux PipeWire / PulseAudio virtual sinks & mic, start live DSP bridge, and sync volumes."""
+        self.stop_virtual_bridge(restore_passthrough=False)
         self._bridge_error = ""
         self._scrub_invalid_saved_devices()
         target_out = self._default_physical_device("render")
@@ -345,17 +383,83 @@ class AudioManager:
         self._bridge_active = bool(res.get("supported"))
         if not self._bridge_active:
             self._bridge_error = str(res.get("reason") or "PipeWire/PulseAudio virtual sinks unavailable")
+        elif self._dsp_bridge.is_supported():
+            resolved = {
+                r.value: (self.get_effective_channel_target(r.value) or "")
+                for r in ALL_ROLES
+            }
+            live_sinks, live_sources = self.backend.list_live_sink_and_source_names()
+            self._pre_fader_roles = self.backend.set_virtual_sink_monitor_volumes(False)
+            dsp_res = self._dsp_bridge.start_channels(
+                resolved,
+                live_sink_names=live_sinks,
+                live_source_names=live_sources,
+                pre_fader_roles=self._pre_fader_roles,
+            )
+            active_roles = {rk for rk, ok in dsp_res.items() if ok}
+            self._dsp_managed_roles = active_roles
+            if active_roles:
+                self.backend.clear_direct_bypass_links(active_roles)
+                logger.info("Live DSP engine active for channels: %s", sorted(active_roles))
         self.apply_os_volumes()
         self._emit_meters()
         return self.get_virtual_status()
 
-    def stop_virtual_bridge(self) -> dict[str, Any]:
+    def stop_virtual_bridge(self, restore_passthrough: bool = False) -> dict[str, Any]:
+        was_active = self._bridge_active
+        managed = set(self._dsp_managed_roles)
         self._bridge_active = False
+        self._dsp_managed_roles.clear()
+        self._dsp_bridge.stop()
+        if restore_passthrough and was_active and managed:
+            try:
+                self.backend.set_virtual_sink_monitor_volumes(True)
+                for role in managed:
+                    eff = self.get_effective_channel_target(role)
+                    if eff:
+                        self.backend.route_virtual_channel_to_device(role, eff)
+            except Exception as exc:
+                logger.debug("Restore passthrough links error: %s", exc)
         for r in ALL_ROLES:
             self._meters[r.value] = 0.0
         self._meters["master"] = 0.0
         self._emit_meters()
         return self.get_virtual_status()
+
+    def _render_sample_block(self, frames: int) -> np.ndarray:
+        with self._lock:
+            buf = self._sample_buf
+            pos = self._sample_pos
+            s_role = self._sample_role
+            byp = self._sample_bypass
+        if buf is None:
+            return np.zeros((frames, 2), dtype=np.float32)
+        end = pos + frames
+        if end <= len(buf):
+            chunk = buf[pos:end]
+            new_pos = end % len(buf)
+        else:
+            part1 = buf[pos:]
+            part2 = buf[: frames - len(part1)]
+            chunk = np.vstack([part1, part2])
+            new_pos = len(part2)
+        with self._lock:
+            self._sample_pos = new_pos
+
+        gain = self._effective_channel_gain(s_role)
+        if byp:
+            proc = (chunk * gain).astype(np.float32)
+        elif s_role == VirtualAudioDevice.CHAT_CAPTURE.value:
+            mono = self.capture_dsp.process(chunk, gain_scale=gain)
+            proc = np.column_stack([mono, mono])
+        else:
+            proc = self.render_dsps.get(s_role, self.render_dsps["game"]).process(chunk, gain_scale=gain)
+
+        rms = float(np.sqrt(np.mean(proc * proc)))
+        self._meters[s_role] = round(clamp(rms * 2.2, 0.0, 1.0), 4)
+        self._meters["master"] = self._meters[s_role]
+        self._emit_meters()
+        return proc[:, :2]
 
     def play_sample(self, role: str, sample_id: str, bypass: bool = False) -> dict[str, Any]:
         if sample_id not in SAMPLE_IDS:
@@ -373,40 +477,7 @@ class AudioManager:
             out_idx = self._resolve_sd_output_index()
             try:
                 def _cb(outdata: np.ndarray, frames: int, _time_info: Any, _status: Any) -> None:
-                    with self._lock:
-                        buf = self._sample_buf
-                        pos = self._sample_pos
-                        s_role = self._sample_role
-                        byp = self._sample_bypass
-                    if buf is None:
-                        outdata.fill(0)
-                        return
-                    end = pos + frames
-                    if end <= len(buf):
-                        chunk = buf[pos:end]
-                        new_pos = end % len(buf)
-                    else:
-                        part1 = buf[pos:]
-                        part2 = buf[: frames - len(part1)]
-                        chunk = np.vstack([part1, part2])
-                        new_pos = len(part2)
-                    with self._lock:
-                        self._sample_pos = new_pos
-
-                    gain = self._effective_channel_gain(s_role)
-                    if byp:
-                        proc = (chunk * gain).astype(np.float32)
-                    elif s_role == VirtualAudioDevice.CHAT_CAPTURE.value:
-                        mono = self.capture_dsp.process(chunk, gain_scale=gain)
-                        proc = np.column_stack([mono, mono])
-                    else:
-                        proc = self.render_dsps.get(s_role, self.render_dsps["game"]).process(chunk, gain_scale=gain)
-
-                    outdata[:, :2] = proc[:, :2]
-                    rms = float(np.sqrt(np.mean(proc * proc)))
-                    self._meters[s_role] = round(clamp(rms * 2.2, 0.0, 1.0), 4)
-                    self._meters["master"] = self._meters[s_role]
-                    self._emit_meters()
+                    outdata[:, :2] = self._render_sample_block(frames)
 
                 self._sample_stream = sd.OutputStream(
                     device=out_idx,
@@ -419,6 +490,9 @@ class AudioManager:
                 self._sample_stream.start()
             except Exception as exc:
                 logger.warning("Sample playback stream failed: %s", exc)
+        else:
+            out_dev = self._default_physical_device("render")
+            self._pulse_audition.open_output("sample", out_dev, 2, self.sample_rate, self._render_sample_block)
         return {"playing": sample_id, "role": self._sample_role, "bypass": self._sample_bypass}
 
     def set_sample_bypass(self, bypass: bool) -> None:
@@ -426,6 +500,7 @@ class AudioManager:
             self._sample_bypass = bool(bypass)
 
     def stop_sample(self) -> None:
+        self._pulse_audition.close_stream("sample")
         with self._lock:
             stream = self._sample_stream
             self._sample_stream = None
@@ -444,77 +519,138 @@ class AudioManager:
 
     def set_mic_monitoring(self, enabled: bool) -> dict[str, Any]:
         self.stop_mic_test()
-        if not enabled or not _HAS_SD:
+        if not enabled:
             return {"monitoring": False}
 
-        in_idx = self._resolve_sd_input_index()
-        out_idx = self._resolve_sd_output_index()
-        try:
-            def _duplex(indata: np.ndarray, outdata: np.ndarray, _frames: int, _ti: Any, _st: Any) -> None:
-                gain = self._effective_channel_gain(VirtualAudioDevice.CHAT_CAPTURE.value)
-                raw_rms = float(np.sqrt(np.mean(indata * indata)))
-                proc = self.capture_dsp.process(indata, gain_scale=gain)
-                proc_rms = float(np.sqrt(np.mean(proc * proc)))
-                outdata[:, 0] = proc
-                outdata[:, 1] = proc
-                self._meters[VirtualAudioDevice.CHAT_CAPTURE.value] = round(clamp(raw_rms * 3.0, 0.0, 1.0), 4)
-                self._meters["micProcessed"] = round(clamp(proc_rms * 3.0, 0.0, 1.0), 4)
-                self._emit_meters()
+        if _HAS_SD:
+            in_idx = self._resolve_sd_input_index()
+            out_idx = self._resolve_sd_output_index()
+            try:
+                def _duplex(indata: np.ndarray, outdata: np.ndarray, _frames: int, _ti: Any, _st: Any) -> None:
+                    gain = self._effective_channel_gain(VirtualAudioDevice.CHAT_CAPTURE.value)
+                    raw_rms = float(np.sqrt(np.mean(indata * indata)))
+                    proc = self.capture_dsp.process(indata, gain_scale=gain)
+                    proc_rms = float(np.sqrt(np.mean(proc * proc)))
+                    outdata[:, 0] = proc
+                    outdata[:, 1] = proc
+                    self._meters[VirtualAudioDevice.CHAT_CAPTURE.value] = round(clamp(raw_rms * 3.0, 0.0, 1.0), 4)
+                    self._meters["micProcessed"] = round(clamp(proc_rms * 3.0, 0.0, 1.0), 4)
+                    self._emit_meters()
 
+                self._mic_monitoring = True
+                self._mic_stream = sd.Stream(
+                    device=(in_idx, out_idx),
+                    samplerate=self.sample_rate,
+                    channels=(1, 2),
+                    blocksize=1024,
+                    dtype="float32",
+                    callback=_duplex,
+                )
+                self._mic_stream.start()
+                return {"monitoring": True}
+            except Exception as exc:
+                self._mic_monitoring = False
+                logger.warning("Mic monitoring failed: %s", exc)
+                return {"monitoring": False, "error": str(exc)}
+
+        in_dev = self._default_physical_device("capture")
+        out_dev = self._default_physical_device("render")
+        if not in_dev or not out_dev:
+            return {"monitoring": False, "error": "Audio device unavailable"}
+        while not self._mic_mon_q.empty():
+            try:
+                self._mic_mon_q.get_nowait()
+            except queue.Empty:
+                break
+
+        def _in_cb(arr: np.ndarray) -> None:
+            mono = arr[:, 0] if arr.ndim > 1 else arr
+            try:
+                self._mic_mon_q.put_nowait(mono.copy())
+            except queue.Full:
+                try:
+                    self._mic_mon_q.get_nowait()
+                    self._mic_mon_q.put_nowait(mono.copy())
+                except Exception:
+                    pass
+
+        def _out_cb(frames: int) -> np.ndarray:
+            try:
+                seg = self._mic_mon_q.get_nowait()
+            except queue.Empty:
+                return np.zeros((frames, 2), dtype=np.float32)
+            if len(seg) < frames:
+                seg = np.pad(seg, (0, frames - len(seg)))
+            elif len(seg) > frames:
+                seg = seg[:frames]
+            gain = self._effective_channel_gain(VirtualAudioDevice.CHAT_CAPTURE.value)
+            raw_rms = float(np.sqrt(np.mean(seg * seg)))
+            proc = self.capture_dsp.process(seg, gain_scale=gain)
+            proc_rms = float(np.sqrt(np.mean(proc * proc)))
+            self._meters[VirtualAudioDevice.CHAT_CAPTURE.value] = round(clamp(raw_rms * 3.0, 0.0, 1.0), 4)
+            self._meters["micProcessed"] = round(clamp(proc_rms * 3.0, 0.0, 1.0), 4)
+            self._emit_meters()
+            return np.column_stack([proc, proc])
+
+        ok_in = self._pulse_audition.open_input("mic_mon_in", in_dev, 1, self.sample_rate, _in_cb)
+        ok_out = self._pulse_audition.open_output("mic_mon_out", out_dev, 2, self.sample_rate, _out_cb) if ok_in else False
+        if ok_in and ok_out:
             self._mic_monitoring = True
-            self._mic_stream = sd.Stream(
-                device=(in_idx, out_idx),
-                samplerate=self.sample_rate,
-                channels=(1, 2),
-                blocksize=1024,
-                dtype="float32",
-                callback=_duplex,
-            )
-            self._mic_stream.start()
             return {"monitoring": True}
-        except Exception as exc:
-            self._mic_monitoring = False
-            logger.warning("Mic monitoring failed: %s", exc)
-            return {"monitoring": False, "error": str(exc)}
+        self._pulse_audition.close_stream("mic_mon_in")
+        self._pulse_audition.close_stream("mic_mon_out")
+        return {"monitoring": False, "error": "PulseAudio mic monitor unavailable"}
 
     def start_mic_record(self, max_seconds: float = 6.0) -> dict[str, Any]:
         self.stop_mic_test()
-        if not _HAS_SD:
-            return {"recording": False, "error": "PortAudio unavailable"}
-        in_idx = self._resolve_sd_input_index()
         max_samples = int(max_seconds * self.sample_rate)
         with self._lock:
             self._mic_recording = True
             self._mic_recorded_chunks = []
 
-        def _rec(indata: np.ndarray, _frames: int, _ti: Any, _st: Any) -> None:
+        def _push_chunk(mono: np.ndarray) -> None:
             with self._lock:
                 if not self._mic_recording:
                     return
-                self._mic_recorded_chunks.append(indata[:, 0].copy())
+                self._mic_recorded_chunks.append(mono.copy())
                 total = sum(len(c) for c in self._mic_recorded_chunks)
-                raw_rms = float(np.sqrt(np.mean(indata * indata)))
+                raw_rms = float(np.sqrt(np.mean(mono * mono)))
                 self._meters[VirtualAudioDevice.CHAT_CAPTURE.value] = round(clamp(raw_rms * 3.0, 0.0, 1.0), 4)
                 if total >= max_samples:
                     self._mic_recording = False
             self._emit_meters()
 
-        try:
-            self._mic_stream = sd.InputStream(
-                device=in_idx,
-                samplerate=self.sample_rate,
-                channels=1,
-                blocksize=1024,
-                dtype="float32",
-                callback=_rec,
-            )
-            self._mic_stream.start()
-            return {"recording": True}
-        except Exception as exc:
+        if _HAS_SD:
+            in_idx = self._resolve_sd_input_index()
+            try:
+                self._mic_stream = sd.InputStream(
+                    device=in_idx,
+                    samplerate=self.sample_rate,
+                    channels=1,
+                    blocksize=1024,
+                    dtype="float32",
+                    callback=lambda indata, _f, _ti, _st: _push_chunk(indata[:, 0]),
+                )
+                self._mic_stream.start()
+                return {"recording": True}
+            except Exception as exc:
+                self._mic_recording = False
+                return {"recording": False, "error": str(exc)}
+
+        in_dev = self._default_physical_device("capture")
+        if not in_dev:
             self._mic_recording = False
-            return {"recording": False, "error": str(exc)}
+            return {"recording": False, "error": "Microphone unavailable"}
+        ok = self._pulse_audition.open_input(
+            "mic_rec", in_dev, 1, self.sample_rate, lambda arr: _push_chunk(arr[:, 0])
+        )
+        if not ok:
+            self._mic_recording = False
+            return {"recording": False, "error": "PulseAudio mic record unavailable"}
+        return {"recording": True}
 
     def stop_mic_record_and_play(self, bypass: bool = False) -> dict[str, Any]:
+        self._pulse_audition.close_stream("mic_rec")
         with self._lock:
             self._mic_recording = False
             chunks = list(self._mic_recorded_chunks)
@@ -535,41 +671,44 @@ class AudioManager:
             self._mic_playback_active = True
             self._mic_playback_bypass = bool(bypass)
 
+        def _render_mic_loop(frames: int) -> np.ndarray:
+            with self._lock:
+                pbuf = self._mic_playback_buf
+                pos = self._mic_playback_pos
+                byp = self._mic_playback_bypass
+            if pbuf is None or len(pbuf) == 0:
+                return np.zeros((frames, 2), dtype=np.float32)
+            end = pos + frames
+            if end <= len(pbuf):
+                seg = pbuf[pos:end]
+                new_pos = end % len(pbuf)
+            else:
+                p1 = pbuf[pos:]
+                p2 = pbuf[: frames - len(p1)]
+                seg = np.concatenate([p1, p2])
+                new_pos = len(p2)
+            with self._lock:
+                self._mic_playback_pos = new_pos
+            gain = self._effective_channel_gain(VirtualAudioDevice.CHAT_CAPTURE.value)
+            proc = (seg * gain).astype(np.float32) if byp else self.capture_dsp.process(seg, gain_scale=gain)
+            self._meters["micProcessed"] = round(clamp(float(np.sqrt(np.mean(proc * proc))) * 3.0, 0.0, 1.0), 4)
+            self._emit_meters()
+            return np.column_stack([proc, proc])
+
         if _HAS_SD:
             out_idx = self._resolve_sd_output_index()
-            def _play(outdata: np.ndarray, frames: int, _ti: Any, _st: Any) -> None:
-                with self._lock:
-                    pbuf = self._mic_playback_buf
-                    pos = self._mic_playback_pos
-                    byp = self._mic_playback_bypass
-                if pbuf is None or len(pbuf) == 0:
-                    outdata.fill(0)
-                    return
-                end = pos + frames
-                if end <= len(pbuf):
-                    seg = pbuf[pos:end]
-                    self._mic_playback_pos = end % len(pbuf)
-                else:
-                    p1 = pbuf[pos:]
-                    p2 = pbuf[: frames - len(p1)]
-                    seg = np.concatenate([p1, p2])
-                    self._mic_playback_pos = len(p2)
-                gain = self._effective_channel_gain(VirtualAudioDevice.CHAT_CAPTURE.value)
-                proc = (seg * gain).astype(np.float32) if byp else self.capture_dsp.process(seg, gain_scale=gain)
-                outdata[:, 0] = proc
-                outdata[:, 1] = proc
-                self._meters["micProcessed"] = round(clamp(float(np.sqrt(np.mean(proc * proc))) * 3.0, 0.0, 1.0), 4)
-                self._emit_meters()
-
             self._mic_stream = sd.OutputStream(
                 device=out_idx,
                 samplerate=self.sample_rate,
                 channels=2,
                 blocksize=1024,
                 dtype="float32",
-                callback=_play,
+                callback=lambda outdata, frames, _ti, _st: outdata.__setitem__(slice(None), _render_mic_loop(frames)),
             )
             self._mic_stream.start()
+        else:
+            out_dev = self._default_physical_device("render")
+            self._pulse_audition.open_output("mic_play", out_dev, 2, self.sample_rate, _render_mic_loop)
         return {"playing": True, "hasRecording": True, "durationSec": round(len(buf) / self.sample_rate, 2)}
 
     def set_mic_playback_bypass(self, bypass: bool) -> None:
@@ -577,6 +716,8 @@ class AudioManager:
             self._mic_playback_bypass = bool(bypass)
 
     def stop_mic_test(self) -> None:
+        for k in ("mic_mon_in", "mic_mon_out", "mic_rec", "mic_play"):
+            self._pulse_audition.close_stream(k)
         with self._lock:
             self._mic_monitoring = False
             self._mic_recording = False
@@ -613,13 +754,30 @@ class AudioManager:
 
                 if self._bridge_active:
                     live_links = self.backend.get_virtual_channel_link_targets()
+                    dsp_targets = self._dsp_bridge.get_active_targets()
+                    dsp_supported = self._dsp_bridge.is_supported()
                     for role in ALL_ROLES:
+                        rk = role.value
                         avail = cap_ids if role == VirtualAudioDevice.CHAT_CAPTURE else render_ids
                         if not avail:
                             continue
-                        eff = self.get_effective_channel_target(role.value, available_ids=avail)
-                        if eff and eff in avail and live_links.get(role.value) != {eff}:
-                            self.backend.route_virtual_channel_to_device(role.value, eff)
+                        eff = self.get_effective_channel_target(rk, available_ids=avail)
+                        if not eff or eff not in avail:
+                            continue
+                        if rk in dsp_targets:
+                            if live_links.get(rk):
+                                self.backend.clear_direct_bypass_links({rk})
+                            if dsp_targets[rk] != eff:
+                                self._dsp_bridge.set_channel_target(
+                                    rk, eff, live_names=avail, pre_fader=(rk in self._pre_fader_roles)
+                                )
+                        elif dsp_supported and self._dsp_bridge.set_channel_target(
+                            rk, eff, live_names=avail, pre_fader=(rk in self._pre_fader_roles)
+                        ):
+                            self._dsp_managed_roles.add(rk)
+                            self.backend.clear_direct_bypass_links({rk})
+                        elif live_links.get(rk) != {eff}:
+                            self.backend.route_virtual_channel_to_device(rk, eff)
             except Exception as exc:
                 logger.debug("Fallback poll error: %s", exc)
 

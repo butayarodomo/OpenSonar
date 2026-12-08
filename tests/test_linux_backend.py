@@ -367,6 +367,42 @@ class TestLinuxBackend(unittest.TestCase):
             self.assertNotIn(("pw-link", ["-d", "501"]), tool_calls)
             self.assertIn(("pw-link", ["OpenSonar_Media:monitor_FL", "bluez_output.bt:playback_FL"]), tool_calls)
 
+    def test_clear_direct_bypass_links_and_pre_fader_monitor(self):
+        pw_objs = [
+            {"id": 90, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink", "node.name": "OpenSonar_Media"}}},
+            {"id": 104, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Source/Virtual", "node.name": "OpenSonar_Mic"}}},
+            {"id": 119, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink", "node.name": "bluez_output.bt"}}},
+            {"id": 64, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Source", "node.name": "alsa_input.mic"}}},
+            {"id": 140, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Stream/Input/Audio", "node.name": "OpenSonar_DSP_In_media"}}},
+            {"id": 141, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Stream/Output/Audio", "node.name": "OpenSonar_DSP_Out_chatCapture"}}},
+            {"id": 500, "type": "PipeWire:Interface:Link", "info": {"output-node-id": 90, "input-node-id": 119}},
+            {"id": 501, "type": "PipeWire:Interface:Link", "info": {"output-node-id": 90, "input-node-id": 140}},
+            {"id": 502, "type": "PipeWire:Interface:Link", "info": {"output-node-id": 64, "input-node-id": 104}},
+            {"id": 503, "type": "PipeWire:Interface:Link", "info": {"output-node-id": 141, "input-node-id": 104}},
+        ]
+        tool_calls = []
+
+        def fake_tool(cmd, args, timeout=3.0):
+            tool_calls.append((cmd, args))
+            if cmd == "pw-dump":
+                return 0, json.dumps(pw_objs)
+            return 0, ""
+
+        be = backend_linux.LinuxAudioBackend()
+        with patch("shutil.which", side_effect=lambda c: f"/usr/bin/{c}"), patch.object(
+            backend_linux, "_run_tool", side_effect=fake_tool
+        ):
+            updated = be.set_virtual_sink_monitor_volumes(False)
+            self.assertEqual(updated, {"media"})
+            self.assertTrue(any(c == "pw-cli" and "90" in a and "false" in " ".join(a) for c, a in tool_calls))
+
+            tool_calls.clear()
+            be.clear_direct_bypass_links({"media", "chatCapture"})
+            self.assertIn(("pw-link", ["-d", "500"]), tool_calls)
+            self.assertIn(("pw-link", ["-d", "502"]), tool_calls)
+            self.assertNotIn(("pw-link", ["-d", "501"]), tool_calls)
+            self.assertNotIn(("pw-link", ["-d", "503"]), tool_calls)
+
 
 if __name__ == "__main__":
     unittest.main()

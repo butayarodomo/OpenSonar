@@ -490,6 +490,8 @@ class ParametricEQWidget(QFrame):
         flt = self._current_filter()
         flt["frequency"] = clamp(freq, 20.0, 20000.0)
         flt["gain"] = clamp(gain, -12.0, 12.0)
+        if abs(flt["gain"]) > 0.05 and not flt.get("enabled", True):
+            flt["enabled"] = True
         self.select_band(band_idx)
         self.configChanged.emit()
 

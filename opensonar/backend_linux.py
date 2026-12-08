@@ -487,6 +487,91 @@ class LinuxAudioBackend:
                 targets[VirtualAudioDevice.CHAT_CAPTURE.value].add(out_name)
         return targets
 
+    def list_live_sink_and_source_names(self) -> tuple[set[str], set[str]]:
+        """Return currently live PulseAudio/PipeWire sink and non-monitor source names."""
+        if shutil.which("pactl"):
+            sinks = {r["name"] for r in self._parse_short("sinks") if r.get("name")}
+            sources = {
+                r["name"]
+                for r in self._parse_short("sources")
+                if r.get("name") and not r["name"].endswith(".monitor")
+            }
+            return sinks, sources
+        sinks = set()
+        sources = set()
+        for obj in self._pw_dump():
+            if obj.get("type") != "PipeWire:Interface:Node":
+                continue
+            props = (obj.get("info") or {}).get("props") or {}
+            mclass = str(props.get("media.class", ""))
+            nm = str(props.get("node.name", ""))
+            if not nm:
+                continue
+            if mclass == "Audio/Sink":
+                sinks.add(nm)
+            elif mclass in ("Audio/Source", "Audio/Source/Virtual"):
+                sources.add(nm)
+        return sinks, sources
+
+    def set_virtual_sink_monitor_volumes(self, enabled: bool = False) -> set[str]:
+        """Toggle PipeWire monitor.channel-volumes on OpenSonar virtual playback sinks.
+
+        Setting this to False keeps OpenSonar_*.monitor at pre-fader 0 dB so EQ, Tone
+        Enhancers, Smart Volume, and Spatial Audio receive unattenuated audio, and channel
+        volume/ChatMix attenuation is applied post-DSP. Returns roles confirmed updated.
+        """
+        updated: set[str] = set()
+        if not shutil.which("pw-cli") or not shutil.which("pw-dump"):
+            return updated
+        objs = self._pw_dump()
+        val_str = "true" if enabled else "false"
+        for role, sname in VIRTUAL_SINK_NAMES.items():
+            nid = self._pw_node_id_by_name(objs, sname)
+            if nid is None:
+                continue
+            rc, _ = _run_tool(
+                "pw-cli",
+                ["s", str(nid), "Props", f'{{ params = [ "monitor.channel-volumes" {val_str} ] }}'],
+            )
+            if rc == 0:
+                updated.add(role)
+        return updated
+
+    def clear_direct_bypass_links(self, roles: set[str] | list[str] | None = None) -> None:
+        """Remove direct hardware bypass wires so live audio flows exclusively through DSP streams."""
+        target_roles = set(roles) if roles is not None else (set(VIRTUAL_SINK_NAMES) | {VirtualAudioDevice.CHAT_CAPTURE.value})
+        for role in target_roles:
+            for mid in self._role_loopback_modules.pop(role, []):
+                _run_pactl(["unload-module", str(mid)])
+
+        if not shutil.which("pw-dump") or not shutil.which("pw-link"):
+            return
+        objs = self._pw_dump()
+        if not objs:
+            return
+        nodes_by_id = {int(o["id"]): o for o in objs if o.get("type") == "PipeWire:Interface:Node"}
+        wanted_sinks = {VIRTUAL_SINK_NAMES[r] for r in target_roles if r in VIRTUAL_SINK_NAMES}
+        clear_mic = VirtualAudioDevice.CHAT_CAPTURE.value in target_roles
+
+        for obj in objs:
+            if obj.get("type") != "PipeWire:Interface:Link":
+                continue
+            li = obj.get("info") or {}
+            onid = li.get("output-node-id")
+            inid = li.get("input-node-id")
+            if onid is None or inid is None:
+                continue
+            out_props = (nodes_by_id.get(int(onid), {}).get("info") or {}).get("props") or {}
+            in_props = (nodes_by_id.get(int(inid), {}).get("info") or {}).get("props") or {}
+            out_name = str(out_props.get("node.name", ""))
+            in_name = str(in_props.get("node.name", ""))
+            out_class = str(out_props.get("media.class", ""))
+            in_class = str(in_props.get("media.class", ""))
+            if out_name in wanted_sinks and in_class == "Audio/Sink":
+                _run_tool("pw-link", ["-d", str(obj["id"])])
+            elif clear_mic and in_name == VIRTUAL_MIC_SOURCE and out_class in ("Audio/Source", "Audio/Source/Virtual"):
+                _run_tool("pw-link", ["-d", str(obj["id"])])
+
     def route_virtual_channel_to_device(self, role: str, target_device_id: str) -> bool:
         """Individually route a single virtual channel (game/chat/media/aux/mic) to a physical device."""
         if not target_device_id or str(target_device_id).startswith(("OpenSonar_", "lordos_voice_")):

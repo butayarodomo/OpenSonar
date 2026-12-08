@@ -92,6 +92,7 @@ class OpenSonarApp:
         self.audio.add_meter_listener(self._meter_listener)
 
         self._save_timer: str | None = None
+        self._pending_save_role: str | None = None
         self._suppress_ui = False
         self._sample_playing: str | None = None
         self._sample_bypass = False
@@ -532,6 +533,9 @@ class OpenSonarApp:
 
     # ------------------------------------------------------------------ Navigation & State Sync
     def switch_tab(self, tab_key: str) -> None:
+        if self._save_timer is not None:
+            self.root.after_cancel(self._save_timer)
+            self._flush_config_save()
         self.active_tab = tab_key
         for k, label, desc, dot_col in SIDEBAR_TABS:
             bar, btn = self._tab_btns[k]
@@ -770,6 +774,7 @@ class OpenSonarApp:
     def _schedule_config_save(self) -> None:
         if self._suppress_ui:
             return
+        self._pending_save_role = self.active_role
         row = self._current_cfg_row()
         if self.active_role == VirtualAudioDevice.CHAT_CAPTURE.value:
             self.audio.capture_dsp.update_config(row["data"])
@@ -782,15 +787,21 @@ class OpenSonarApp:
 
     def _flush_config_save(self) -> None:
         self._save_timer = None
-        row = self._current_cfg_row()
+        role = self._pending_save_role or self.active_role
+        self._pending_save_role = None
+        row = self.selected_configs.get(role)
+        if not row:
+            return
         updated = self.store.update_config(row["id"], row["data"])
         if updated:
-            self.selected_configs[self.active_role] = updated
+            self.selected_configs[role] = updated
 
     def _set_cfg_val(self, key: str, val: float) -> None:
         if self._suppress_ui:
             return
         self._current_cfg_row()["data"][key] = round(float(val), 2)
+        if key == "generalGain":
+            self.chan_eq.redraw()
         self._schedule_config_save()
 
     def _on_chan_global_toggle(self) -> None:
@@ -808,6 +819,7 @@ class OpenSonarApp:
         if abs(val) > 0.05 and not var.get():
             var.set(True)
         self._current_cfg_row()["data"][key] = {"enabled": bool(var.get()), "value": val}
+        self.chan_eq.redraw()
         self._schedule_config_save()
 
     def _on_smart_vol_change(self) -> None:
