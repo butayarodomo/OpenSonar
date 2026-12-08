@@ -5,9 +5,10 @@ from __future__ import annotations
 import math
 from typing import Any, Callable
 
-from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, pyqtSignal
+from PyQt6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
+    QFontMetrics,
     QLinearGradient,
     QMouseEvent,
     QPainter,
@@ -23,12 +24,16 @@ from PyQt6.QtWidgets import (
     QLabel,
     QPushButton,
     QSizePolicy,
+    QStyle,
+    QStyleOptionButton,
+    QStyleOptionComboBox,
+    QStylePainter,
     QVBoxLayout,
     QWidget,
 )
 
 from ..dsp import chatmix_gains
-from ..models import clamp
+from ..models import clamp, fader_dot_rgb
 from .theme import (
     BG_CARD,
     BG_ELEVATED,
@@ -49,12 +54,160 @@ from .theme import (
     color_alpha,
     draw_vector_icon,
     make_icon,
+    qss_gradient,
+    role_gradient_pair,
     ui_font,
 )
 
 
+class ElidedLabel(QLabel):
+    """Single-line label that dynamically elides overflow text with '...' and preserves tooltip."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        self._full_text = str(text)
+        self._custom_tip = ""
+        super().__init__(text, parent)
+        self.setMinimumWidth(0)
+
+    def fullText(self) -> str:
+        return self._full_text
+
+    def sizeHint(self) -> QSize:
+        sh = super().sizeHint()
+        fm = self.fontMetrics()
+        m = self.contentsMargins()
+        full_w = fm.horizontalAdvance(self._full_text) + m.left() + m.right() + 2
+        return QSize(max(sh.width(), full_w), sh.height())
+
+    def minimumSizeHint(self) -> QSize:
+        sh = super().minimumSizeHint()
+        return QSize(0, sh.height())
+
+    def setText(self, text: str) -> None:
+        self._full_text = str(text)
+        self._apply_elide()
+
+    def setToolTip(self, tip: str) -> None:
+        self._custom_tip = str(tip)
+        super().setToolTip(tip)
+
+    def _apply_elide(self) -> None:
+        avail = self.contentsRect().width()
+        if avail <= 4:
+            super().setText(self._full_text)
+            return
+        elided = self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight, avail)
+        super().setText(elided)
+        if not self._custom_tip:
+            super().setToolTip(self._full_text if elided != self._full_text else "")
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        self._apply_elide()
+
+    def showEvent(self, e) -> None:
+        super().showEvent(e)
+        self._apply_elide()
+
+
+class ElidedButton(QPushButton):
+    """PushButton that dynamically elides long text inside its available width without clipping."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        self._full_text = str(text)
+        self._custom_tip = ""
+        super().__init__(text, parent)
+        self.setMinimumWidth(0)
+
+    def fullText(self) -> str:
+        return self._full_text
+
+    def sizeHint(self) -> QSize:
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        opt.text = self._full_text
+        sz = self.fontMetrics().size(Qt.TextFlag.TextShowMnemonic, self._full_text)
+        if not opt.icon.isNull():
+            sz.setWidth(sz.width() + opt.iconSize.width() + 6)
+        return self.style().sizeFromContents(QStyle.ContentsType.CT_PushButton, opt, sz, self)
+
+    def minimumSizeHint(self) -> QSize:
+        sh = super().minimumSizeHint()
+        return QSize(min(28, sh.width()), sh.height())
+
+    def setText(self, text: str) -> None:
+        self._full_text = str(text)
+        self._apply_elide()
+
+    def setToolTip(self, tip: str) -> None:
+        self._custom_tip = str(tip)
+        super().setToolTip(tip)
+
+    def _apply_elide(self) -> None:
+        if self.width() <= 8:
+            super().setText(self._full_text)
+            return
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        cr = self.style().subElementRect(QStyle.SubElement.SE_PushButtonContents, opt, self)
+        avail = cr.width() - 4
+        if not self.icon().isNull():
+            avail -= self.iconSize().width() + 4
+        if avail <= 6:
+            return
+        elided = self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight, avail)
+        super().setText(elided)
+        if not self._custom_tip:
+            super().setToolTip(self._full_text if elided != self._full_text else "")
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        self._apply_elide()
+
+    def showEvent(self, e) -> None:
+        super().showEvent(e)
+        self._apply_elide()
+
+
+class ElidedComboBox(QComboBox):
+    """ComboBox that paints elided active text cleanly while preserving full itemText() values."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(4)
+        self.setMinimumWidth(0)
+        self.view().setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.view().setMinimumWidth(210)
+        self.currentIndexChanged.connect(self._sync_tip)
+
+    def _sync_tip(self, _idx: int) -> None:
+        txt = self.currentText()
+        if txt:
+            self.setToolTip(txt)
+
+    def minimumSizeHint(self) -> QSize:
+        sh = super().minimumSizeHint()
+        return QSize(min(48, sh.width()), sh.height())
+
+    def paintEvent(self, _e) -> None:
+        p = QStylePainter(self)
+        opt = QStyleOptionComboBox()
+        self.initStyleOption(opt)
+        p.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, opt)
+        edit_rect = self.style().subControlRect(QStyle.ComplexControl.CC_ComboBox, opt, QStyle.SubControl.SC_ComboBoxEditField, self)
+        avail = max(8, edit_rect.width() - 4)
+        opt.currentText = self.fontMetrics().elidedText(opt.currentText, Qt.TextElideMode.ElideRight, avail)
+        p.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, opt)
+
+
 def _ctrl_or_alt_held(modifiers: Qt.KeyboardModifier) -> bool:
     return bool(modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier))
+
+
+def _dot_gradient_color(t: float) -> QColor:
+    """Build QColor from shared unified fader dot gradient."""
+    return QColor(*fader_dot_rgb(t))
 
 
 class SonarToggleSwitch(QWidget):
@@ -81,8 +234,8 @@ class SonarToggleSwitch(QWidget):
     def _update_size(self) -> None:
         w = 40
         if self._label:
-            fm = self.fontMetrics()
-            w += 8 + fm.horizontalAdvance(self._label) + 4
+            fm = QFontMetrics(ui_font(10, bold=False))
+            w = 46 + fm.horizontalAdvance(self._label) + 8
         self.setFixedSize(w, 24)
 
     def isChecked(self) -> bool:
@@ -119,12 +272,20 @@ class SonarToggleSwitch(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         track_rect = QRectF(1, 3, 38, 18)
-        bg = QColor(self._accent) if self._checked else QColor("#383F4D" if not self._hovered else "#464F60")
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(bg)
+        if self._checked:
+            c1, c2 = role_gradient_pair("", self._accent)
+            tgrad = QLinearGradient(track_rect.topLeft(), track_rect.topRight())
+            tgrad.setColorAt(0.0, QColor(c1))
+            tgrad.setColorAt(1.0, QColor(c2))
+            p.setBrush(tgrad)
+        else:
+            p.setBrush(QColor("#383F4D" if not self._hovered else "#464F60"))
         p.drawRoundedRect(track_rect, 9.0, 9.0)
 
         kx = 22.0 if self._checked else 4.0
+        p.setBrush(QColor(0, 0, 0, 75))
+        p.drawEllipse(QRectF(kx, 5.8, 14.0, 14.0))
         p.setBrush(QColor("#FFFFFF"))
         p.drawEllipse(QRectF(kx, 5.0, 14.0, 14.0))
 
@@ -182,17 +343,19 @@ class SegmentedBar(QFrame):
         self._sync_styles()
 
     def _sync_styles(self) -> None:
+        c1, c2 = role_gradient_pair("", self._accent)
+        grad_bg = qss_gradient(c1, c2, horizontal=True)
         for key, btn in self._buttons.items():
             active = key == self._selected
             if active:
                 btn.setStyleSheet(
-                    f"QPushButton {{ background-color: {self._accent}; color: #FFFFFF; border: none; "
-                    f"border-radius: 5px; padding: 4px 8px; font-size: 11px; font-weight: 700; }}"
+                    f"QPushButton {{ background-color: {grad_bg}; color: #FFFFFF; border: none; "
+                    f"border-radius: 5px; padding: 4px 7px; font-size: 10px; font-weight: 700; }}"
                 )
             else:
                 btn.setStyleSheet(
                     f"QPushButton {{ background-color: transparent; color: {TEXT_SECONDARY}; border: none; "
-                    f"border-radius: 5px; padding: 4px 8px; font-size: 11px; font-weight: 600; }}"
+                    f"border-radius: 5px; padding: 4px 7px; font-size: 10px; font-weight: 600; }}"
                     f"QPushButton:hover {{ color: {TEXT_PRIMARY}; background-color: {BG_ELEVATED}; }}"
                 )
 
@@ -311,17 +474,24 @@ class _SliderTrack(QWidget):
         p.setBrush(QColor("#2C323E"))
         p.drawRoundedRect(QRectF(pad, mid_y - 2.5, max(1.0, w - 2 * pad), 5.0), 2.5, 2.5)
 
+        c1, c2 = role_gradient_pair("", self.accent)
         if self.min_val < 0 < self.max_val:
             zero_ratio = (0.0 - self.min_val) / span
             zx = pad + zero_ratio * max(1.0, w - 2 * pad)
             p.setBrush(QColor(BORDER_STRONG))
             p.drawRect(QRectF(zx - 0.8, mid_y - 5.0, 1.6, 10.0))
             x_lo, x_hi = min(zx, kx), max(zx, kx)
-            p.setBrush(QColor(self.accent))
+            tgrad = QLinearGradient(QPointF(x_lo, mid_y), QPointF(max(x_lo + 2.0, x_hi), mid_y))
+            tgrad.setColorAt(0.0, QColor(c1))
+            tgrad.setColorAt(1.0, QColor(c2))
+            p.setBrush(tgrad)
             p.drawRoundedRect(QRectF(x_lo, mid_y - 2.5, max(2.0, x_hi - x_lo), 5.0), 2.5, 2.5)
         else:
             fill_w = max(2.0, kx - pad)
-            p.setBrush(QColor(self.accent))
+            tgrad = QLinearGradient(QPointF(pad, mid_y), QPointF(pad + fill_w, mid_y))
+            tgrad.setColorAt(0.0, QColor(c1))
+            tgrad.setColorAt(1.0, QColor(c2))
+            p.setBrush(tgrad)
             p.drawRoundedRect(QRectF(pad, mid_y - 2.5, fill_w, 5.0), 2.5, 2.5)
             if self._playing and ratio > 0.02 and fill_w > 12.0:
                 lvl_factor = self._level if self._level > 0.0 else 0.65
@@ -518,13 +688,22 @@ class _ArcDialCanvas(QWidget):
         col = QColor(self.accent if self._enabled else TEXT_MUTED)
 
         if abs(val_deg - zero_deg) > 0.5:
-            p.setPen(QPen(col, 6.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            if self._enabled:
+                c1, c2 = role_gradient_pair("", self.accent)
+                agrad = QLinearGradient(arc_rect.bottomLeft(), arc_rect.topRight())
+                agrad.setColorAt(0.0, QColor(c1))
+                agrad.setColorAt(1.0, QColor(c2))
+                p.setPen(QPen(agrad, 6.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            else:
+                p.setPen(QPen(col, 6.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.drawArc(arc_rect, int(zero_deg * 16), int((val_deg - zero_deg) * 16))
 
-        # Inner knob face
-        face_col = QColor("#252A35" if self._hovered else "#1E222B")
+        # Inner metallic gradient knob face
+        face_grad = QLinearGradient(QPointF(cx, cy - r + 8.0), QPointF(cx, cy + r - 8.0))
+        face_grad.setColorAt(0.0, QColor("#293044" if self._hovered else "#23283A"))
+        face_grad.setColorAt(1.0, QColor("#181C29"))
         p.setPen(QPen(QColor(BORDER_STRONG), 1.5))
-        p.setBrush(face_col)
+        p.setBrush(face_grad)
         p.drawEllipse(QPointF(cx, cy), r - 8.0, r - 8.0)
 
         # Pointer pip on inner ring
@@ -653,7 +832,7 @@ class _PlayingBarsIcon(QWidget):
 
 
 class _FaderAndMeterCanvas(QWidget):
-    """Vertical pro-console fader track + ticks + fader cap + segmented 20-LED peak meter."""
+    """Unified vertical pro-console volume slider merged directly with the live segmented LED audio meter."""
 
     changed = pyqtSignal(float)
 
@@ -667,7 +846,8 @@ class _FaderAndMeterCanvas(QWidget):
         self._playing = False
         self._anim_phase = 0.0
         self._dragging = False
-        self.setFixedSize(64 if compact else 74, 120 if compact else 148)
+        self._hovered = False
+        self.setFixedSize(68 if compact else 76, 120 if compact else 148)
         self.setCursor(Qt.CursorShape.SizeVerCursor)
 
     def _y_bounds(self) -> tuple[float, float]:
@@ -705,6 +885,14 @@ class _FaderAndMeterCanvas(QWidget):
         self.update()
         self.changed.emit(self._volume)
 
+    def enterEvent(self, _e) -> None:
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, _e) -> None:
+        self._hovered = False
+        self.update()
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._dragging = True
@@ -716,6 +904,7 @@ class _FaderAndMeterCanvas(QWidget):
 
     def mouseReleaseEvent(self, _e: QMouseEvent) -> None:
         self._dragging = False
+        self.update()
 
     def mouseDoubleClickEvent(self, _e: QMouseEvent) -> None:
         self._volume = 1.0
@@ -737,84 +926,131 @@ class _FaderAndMeterCanvas(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         top, bot = self._y_bounds()
         span = max(1.0, bot - top)
+        is_compact = self.width() < 72
 
-        # Left dB / % scale ticks
-        p.setFont(ui_font(7, bold=False, mono=True))
-        left_pad = 16 if self.width() < 70 else 21
-        for pct in (100, 75, 50, 25, 0):
-            ty = bot - (pct / 100.0) * span
-            p.setPen(QColor("#3A4252"))
-            p.drawLine(QPointF(left_pad, ty), QPointF(left_pad + 5, ty))
-            p.setPen(QColor(TEXT_MUTED))
-            p.drawText(QRectF(0, ty - 7, left_pad - 2, 14), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, str(pct))
-
-        # Fader rail
-        tx = left_pad + 14.0
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#111318"))
-        p.drawRoundedRect(QRectF(tx - 3.5, top, 7.0, span), 3.5, 3.5)
-
+        # Capsule track centered to leave balanced room on right for the pointer flag badge
+        bar_w = 13.0 if is_compact else 15.0
+        cx = 21.0 if is_compact else 23.0
+        bar_x = cx - bar_w / 2.0
         ky = bot - self._volume * span
-        active_col = QColor("#525B6E" if self._muted else self.accent)
-        fill_h = max(0.0, bot - ky)
-        p.setBrush(active_col)
-        p.drawRoundedRect(QRectF(tx - 3.5, ky, 7.0, fill_h), 3.5, 3.5)
+        n_dots = 16 if is_compact else 20
+        dot_r = 2.2 if is_compact else 2.5
 
+        # Outer recessed dark capsule housing (matches reference beveled pill)
+        outer_top = top - dot_r - 3.5
+        outer_h = span + 2.0 * dot_r + 7.0
+        p.setPen(QPen(QColor("#383B4A"), 0.9))
+        p.setBrush(QColor("#232430"))
+        p.drawRoundedRect(QRectF(bar_x, outer_top, bar_w, outer_h), bar_w / 2.0, bar_w / 2.0)
+
+        # Deep inner dot channel
+        inner_pad = 2.2
+        inner_w = bar_w - 2.0 * inner_pad
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#14151D"))
+        p.drawRoundedRect(
+            QRectF(bar_x + inner_pad, outer_top + 2.0, inner_w, outer_h - 4.0),
+            inner_w / 2.0,
+            inner_w / 2.0,
+        )
+
+        # Circular gradient dot LED meter integrated inside the slider capsule
         is_live = self._playing and (not self._muted) and self._volume > 0.01
-        if is_live and fill_h > 10.0:
-            # Upward glow intensity driven directly by live audio meter (zero synthetic bounce)
-            amp = clamp(self._meter if self._meter > 0.0 else 0.55, 0.15, 1.0)
-            pulse_y = bot - (self._anim_phase % 1.0) * fill_h
-            wave = QLinearGradient(QPointF(tx, pulse_y + 18.0), QPointF(tx, pulse_y - 18.0))
-            wave.setColorAt(0.0, color_alpha("#FFFFFF", 0))
-            wave.setColorAt(0.5, color_alpha("#FFFFFF", int(round(65 + 150 * amp))))
-            wave.setColorAt(1.0, color_alpha("#FFFFFF", 0))
-            p.setBrush(wave)
-            p.drawRoundedRect(QRectF(tx - 3.5, ky, 7.0, fill_h), 3.5, 3.5)
+        raw_meter = 0.0 if (self._muted or self._volume <= 0.01) else self._meter
+        raw_peak = 0.0 if (self._muted or self._volume <= 0.01) else self._peak
+        if is_live and raw_meter < 0.02:
+            raw_meter = 0.25 + 0.12 * math.sin(self._anim_phase * 2.0 * math.pi)
+        eff_meter = raw_meter * self._volume
+        eff_peak = raw_peak * self._volume
 
-            aura = 10.5 + 5.0 * amp
-            p.setBrush(color_alpha(self.accent, int(round(32 + 72 * amp))))
-            p.drawRoundedRect(QRectF(tx - aura, ky - 10.0, aura * 2.0, 20.0), 6.0, 6.0)
+        denom = float(max(1, n_dots - 1))
+        for i in range(n_dots):
+            frac = i / denom
+            dy = bot - frac * span
+            in_vol = (self._volume > 0.01) and (frac <= self._volume + 0.025)
+            lit = in_vol and (eff_meter >= (frac - 0.025))
+            is_peak = in_vol and (abs(eff_peak - frac) <= (1.0 / denom)) and (eff_peak > 0.03)
 
-        # Pro console fader cap
-        cap_half = 10.0 if self.width() < 70 else 12.0
-        cap = QRectF(tx - cap_half, ky - 8.0, cap_half * 2.0, 16.0)
-        grad = QLinearGradient(cap.topLeft(), cap.bottomLeft())
-        grad.setColorAt(0.0, QColor("#E2E6EE"))
-        grad.setColorAt(0.5, QColor("#C4CBD8"))
-        grad.setColorAt(1.0, QColor("#9AA3B5"))
+            if self._muted:
+                p.setBrush(QColor("#4C5363" if in_vol else "#2B303C"))
+                p.drawEllipse(QPointF(cx, dy), dot_r, dot_r)
+                continue
+
+            if not in_vol:
+                p.setBrush(QColor("#788292"))
+                p.drawEllipse(QPointF(cx, dy), dot_r, dot_r)
+                continue
+
+            base_c = _dot_gradient_color(frac)
+            if is_live or raw_meter >= 0.02:
+                if lit or is_peak:
+                    rel_pos = frac / max(0.05, self._volume)
+                    wave_boost = max(0.0, 1.0 - abs(rel_pos - (self._anim_phase % 1.0)) * 3.2)
+                    p.setBrush(color_alpha(base_c.name(), int(round(50 + 55 * wave_boost))))
+                    p.drawEllipse(QPointF(cx, dy), dot_r + 1.3, dot_r + 1.3)
+                    p.setBrush(base_c)
+                    p.drawEllipse(QPointF(cx, dy), dot_r + 0.25 * wave_boost, dot_r + 0.25 * wave_boost)
+                else:
+                    p.setBrush(color_alpha(base_c.name(), 120))
+                    p.drawEllipse(QPointF(cx, dy), dot_r, dot_r)
+            else:
+                p.setBrush(base_c)
+                p.drawEllipse(QPointF(cx, dy), dot_r, dot_r)
+
+        # Right-pointing dark beveled pointer badge ("◀ 80") directly at the slider handle height ky
+        x_tip = cx + dot_r + 1.5
+        nose_w = 6.5 if is_compact else 7.5
+        flag_w = 23.0 if is_compact else 26.0
+        flag_h = 15.0 if is_compact else 16.5
+        half_h = flag_h / 2.0
+
+        def _make_flag_path(dx: float = 0.0, dy_off: float = 0.0, inset: float = 0.0) -> QPainterPath:
+            xt = x_tip + dx + inset
+            xk = x_tip + nose_w + dx
+            xr = x_tip + nose_w + flag_w + dx - inset
+            yt = ky - half_h + dy_off + inset
+            yb = ky + half_h + dy_off - inset
+            ym = ky + dy_off
+            path = QPainterPath()
+            path.moveTo(xt, ym)
+            path.lineTo(xk, yt)
+            path.lineTo(xr, yt)
+            path.lineTo(xr, yb)
+            path.lineTo(xk, yb)
+            path.closeSubpath()
+            return path
+
+        # Soft drop shadow under pointer flag
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 105))
+        p.drawPath(_make_flag_path(0.6, 1.8))
+
+        # Main dark beveled flag body
+        grad = QLinearGradient(QPointF(x_tip, ky - half_h), QPointF(x_tip, ky + half_h))
+        if self._hovered or self._dragging:
+            grad.setColorAt(0.0, QColor("#353949"))
+            grad.setColorAt(1.0, QColor("#222532"))
+            edge_col = QColor("#676E86")
+        else:
+            grad.setColorAt(0.0, QColor("#2A2D39"))
+            grad.setColorAt(1.0, QColor("#1A1C25"))
+            edge_col = QColor("#45495C")
         p.setBrush(grad)
-        p.setPen(QPen(active_col, 1.4))
-        p.drawRoundedRect(cap, 4.0, 4.0)
-        p.setPen(QPen(QColor("#1A1D24"), 2.0))
-        p.drawLine(QPointF(tx - 6.0, ky), QPointF(tx + 6.0, ky))
+        p.setPen(QPen(edge_col, 1.0))
+        p.drawPath(_make_flag_path())
 
-        # Segmented 20-bar LED meter on right driven by real audio RMS/peak
-        mx = tx + cap_half + 7.0
-        mw = 7.0 if self.width() < 70 else 8.0
-        n_segs = 20
-        gap = 2.0
-        seg_h = (span - gap * (n_segs - 1)) / n_segs
-        eff_meter = 0.0 if self._muted else self._meter
-        eff_peak = 0.0 if self._muted else self._peak
+        # Inner subtle frame inside pointer badge
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor("#14151D"), 0.8))
+        p.drawPath(_make_flag_path(inset=1.6))
 
-        for i in range(n_segs):
-            frac = (i + 1) / n_segs
-            sy = bot - (i + 1) * seg_h - i * gap
-            lit = eff_meter >= (frac - 0.025)
-            is_peak = abs(eff_peak - frac) <= (1.0 / n_segs) and eff_peak > 0.03
-            if frac > 0.85:
-                on_c = QColor(DANGER)
-            elif frac > 0.68:
-                on_c = QColor(WARN)
-            else:
-                on_c = QColor(OK)
-            if lit or is_peak:
-                p.setBrush(on_c)
-            else:
-                p.setBrush(QColor("#1A1F28"))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.drawRoundedRect(QRectF(mx, sy, mw, max(1.5, seg_h)), 1.5, 1.5)
+        # Percentage number inside the pointer badge
+        pct_text = str(int(round(self._volume * 100)))
+        txt_col = QColor("#656D7E") if self._muted else (QColor("#EEF2F8") if (self._hovered or self._dragging) else QColor("#A0A9BA"))
+        p.setPen(txt_col)
+        p.setFont(ui_font(7 if is_compact else 8, bold=True, mono=True))
+        text_rect = QRectF(x_tip + nose_w - 0.5, ky - half_h, flag_w, flag_h)
+        p.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, pct_text)
         p.end()
 
 
@@ -847,40 +1083,38 @@ class SonarFaderStrip(QFrame):
         self._suppress_dev = False
 
         self.setObjectName("Card")
-        self.setMinimumWidth(94 if compact else 124)
+        self.setMinimumWidth(86 if compact else 110)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(6 if compact else 9, 6, 6 if compact else 9, 6 if compact else 8)
         lay.setSpacing(4 if compact else 5)
 
-        # Colored top bar
+        # Gradient colored top bar
+        c1, c2 = role_gradient_pair(role_key, accent)
         top_bar = QFrame(self)
         top_bar.setFixedHeight(3)
-        top_bar.setStyleSheet(f"background-color: {accent}; border-radius: 2px; border: none;")
+        top_bar.setStyleSheet(f"background-color: {qss_gradient(c1, c2)}; border-radius: 2px; border: none;")
         lay.addWidget(top_bar)
 
-        # Header with vector icon + name
+        # Header with vector icon + elided name
         hrow = QHBoxLayout()
         hrow.setContentsMargins(0, 1, 0, 0)
         hrow.setSpacing(5)
         ico = QLabel(self)
         ico.setPixmap(make_icon(role_key, accent, 15).pixmap(15, 15))
         ico.setStyleSheet("background: transparent; border: none;")
-        lbl = QLabel(title, self)
-        lbl.setMinimumWidth(44)
-        lbl.setFont(ui_font(11, bold=True))
+        lbl = ElidedLabel(title, self)
+        lbl.setFont(ui_font(10 if compact else 11, bold=True))
         lbl.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent; border: none;")
         hrow.addWidget(ico)
-        hrow.addWidget(lbl)
-        hrow.addStretch(1)
+        hrow.addWidget(lbl, stretch=1)
         self.playing_badge = _PlayingBarsIcon(accent, self)
         hrow.addWidget(self.playing_badge)
         lay.addLayout(hrow)
 
         # Optional Preset Pill (on Game/Chat/Media/Aux/Mic)
-        self.btn_preset: QPushButton | None = None
+        self.btn_preset: ElidedButton | None = None
         if show_preset:
-            self.btn_preset = QPushButton("Flat (Reference)", self)
-            self.btn_preset.setMinimumWidth(64)
+            self.btn_preset = ElidedButton("Flat (Reference)", self)
             self.btn_preset.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             self.btn_preset.setCursor(Qt.CursorShape.PointingHandCursor)
             self.btn_preset.setToolTip("Open preset browser or edit channel")
@@ -893,11 +1127,10 @@ class SonarFaderStrip(QFrame):
             lay.addWidget(self.btn_preset)
 
         # Optional Hardware Device Combo (Master + per-channel physical output/input routing)
-        self.cmb_device: QComboBox | None = None
+        self.cmb_device: ElidedComboBox | None = None
         if show_device_combo:
-            self.cmb_device = QComboBox(self)
-            self.cmb_device.setMinimumWidth(60)
-            self.cmb_device.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            self.cmb_device = ElidedComboBox(self)
+            self.cmb_device.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             self.cmb_device.setToolTip("Physical hardware target for this channel")
             self.cmb_device.setStyleSheet(
                 f"QComboBox {{ background-color: {BG_INSET}; color: {TEXT_SECONDARY}; border: 1px solid {BORDER_SUBTLE}; "
@@ -975,8 +1208,7 @@ class SonarFaderStrip(QFrame):
 
     def setPresetName(self, name: str) -> None:
         if self.btn_preset is not None:
-            short = name if len(name) <= 18 else (name[:16] + "…")
-            self.btn_preset.setText(short)
+            self.btn_preset.setText(name)
             self.btn_preset.setToolTip(f"Active Preset: {name} (click to switch)")
 
     def _on_fader_moved(self, vol: float) -> None:
@@ -1021,7 +1253,7 @@ class SonarFaderStrip(QFrame):
             self.btn_mute.setIcon(make_icon("mute", "#FFFFFF", 14))
             self.btn_mute.setText(" MUTED")
             self.btn_mute.setStyleSheet(
-                f"QPushButton {{ background-color: {DANGER}; color: #FFFFFF; border: 1px solid {DANGER}; "
+                f"QPushButton {{ background-color: {qss_gradient('#DC2626', '#F43F5E')}; color: #FFFFFF; border: 1px solid {DANGER}; "
                 f"border-radius: 6px; padding: 5px 8px; font-size: 11px; font-weight: 700; }}"
             )
         else:
@@ -1037,7 +1269,7 @@ class SonarFaderStrip(QFrame):
             if self._enabled:
                 self.btn_enable.setText("● ON")
                 self.btn_enable.setStyleSheet(
-                    f"QPushButton {{ background-color: rgba(34, 197, 94, 0.16); color: #86EFAC; "
+                    f"QPushButton {{ background-color: {qss_gradient('rgba(16, 185, 129, 0.24)', 'rgba(6, 182, 212, 0.22)')}; color: #86EFAC; "
                     f"border: 1px solid rgba(34, 197, 94, 0.45); border-radius: 5px; padding: 3px 4px; font-size: 10px; font-weight: 700; }}"
                 )
             else:
@@ -1056,7 +1288,7 @@ class _ChatMixTrack(QWidget):
         self._balance = clamp(balance, -1.0, 1.0)
         self._dragging = False
         self.setFixedHeight(32)
-        self.setMinimumWidth(180)
+        self.setMinimumWidth(110)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def set_balance(self, bal: float) -> None:
@@ -1105,16 +1337,19 @@ class _ChatMixTrack(QWidget):
         mid_x = w / 2.0
         mid_y = self.height() / 2.0
 
-        # Track left (Game Cyan) and right (Chat Purple)
+        # Continuous horizontal gradient rail (Game Cyan -> Indigo -> Chat Purple -> Magenta)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor("#111318"))
         p.drawRoundedRect(QRectF(pad, mid_y - 4.0, max(1.0, w - 2 * pad), 8.0), 4.0, 4.0)
 
-        p.setBrush(color_alpha(ROLE_COLORS["game"], 180))
-        p.drawRoundedRect(QRectF(pad, mid_y - 3.5, max(1.0, mid_x - pad), 7.0), 3.5, 3.5)
-
-        p.setBrush(color_alpha(ROLE_COLORS["chatRender"], 180))
-        p.drawRoundedRect(QRectF(mid_x, mid_y - 3.5, max(1.0, w - pad - mid_x), 7.0), 3.5, 3.5)
+        rail_w = max(2.0, w - 2 * pad)
+        cgrad = QLinearGradient(QPointF(pad, mid_y), QPointF(pad + rail_w, mid_y))
+        cgrad.setColorAt(0.0, color_alpha("#00C6FF", 215))
+        cgrad.setColorAt(0.45, color_alpha("#6366F1", 210))
+        cgrad.setColorAt(0.75, color_alpha("#A855F7", 215))
+        cgrad.setColorAt(1.0, color_alpha("#EC4899", 215))
+        p.setBrush(cgrad)
+        p.drawRoundedRect(QRectF(pad, mid_y - 3.5, rail_w, 7.0), 3.5, 3.5)
 
         # Center detent tick
         p.setPen(QPen(QColor(TEXT_MUTED), 2.0))
@@ -1122,10 +1357,10 @@ class _ChatMixTrack(QWidget):
 
         kx = pad + ((self._balance + 1.0) / 2.0) * max(1.0, w - 2 * pad)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(color_alpha(SS_ORANGE, 75))
+        p.setBrush(color_alpha("#FF5E2B", 85))
         p.drawEllipse(QPointF(kx, mid_y), 13.0, 13.0)
         p.setBrush(QColor("#FFFFFF"))
-        p.setPen(QPen(QColor(SS_ORANGE), 2.5))
+        p.setPen(QPen(QColor("#FF5E2B"), 2.5))
         p.drawEllipse(QPointF(kx, mid_y), 8.5, 8.5)
         p.end()
 
@@ -1277,6 +1512,8 @@ class AppRoutingBoard(QFrame):
             self.lanes_grid.setColumnStretch(col_idx, 1)
             lane = QFrame(self)
             lane.setObjectName("InsetCard")
+            lane.setMinimumWidth(0)
+            lane.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             lane.setStyleSheet(
                 f"QFrame#InsetCard {{ background-color: {BG_INSET}; border: 1px solid {BORDER_SUBTLE}; border-radius: 8px; }}"
             )
@@ -1287,14 +1524,15 @@ class AppRoutingBoard(QFrame):
             llay.setContentsMargins(6, 7, 6, 7)
             llay.setSpacing(5)
 
+            c1, c2 = role_gradient_pair(key, color)
             bar = QFrame(lane)
             bar.setFixedHeight(3)
-            bar.setStyleSheet(f"background-color: {color}; border-radius: 2px; border: none;")
+            bar.setStyleSheet(f"background-color: {qss_gradient(c1, c2)}; border-radius: 2px; border: none;")
             llay.addWidget(bar)
 
             cards = [s for s in self._sessions if (s.get("channel") or "unassigned") == key]
             lh = QHBoxLayout()
-            l_lbl = QLabel(label, lane)
+            l_lbl = ElidedLabel(label, lane)
             l_lbl.setFont(ui_font(10, bold=True))
             l_lbl.setStyleSheet(f"color: {TEXT_PRIMARY}; border: none; background: transparent;")
             c_lbl = QLabel(str(len(cards)), lane)
@@ -1304,8 +1542,7 @@ class AppRoutingBoard(QFrame):
             c_lbl.setStyleSheet(
                 f"background-color: {BG_ELEVATED}; color: {TEXT_SECONDARY}; border-radius: 9px; border: none;"
             )
-            lh.addWidget(l_lbl)
-            lh.addStretch(1)
+            lh.addWidget(l_lbl, stretch=1)
             lh.addWidget(c_lbl)
             llay.addLayout(lh)
 
@@ -1314,7 +1551,7 @@ class AppRoutingBoard(QFrame):
                 if key == "unassigned"
                 else str(virtual_channels.get(key, {}).get("deviceId") or f"OpenSonar_{label}")
             )
-            sub_lbl = QLabel(sink_sub, lane)
+            sub_lbl = ElidedLabel(sink_sub, lane)
             sub_lbl.setFont(ui_font(8, mono=True))
             sub_lbl.setStyleSheet(f"color: {TEXT_MUTED}; border: none; background: transparent;")
             llay.addWidget(sub_lbl)
@@ -1344,6 +1581,8 @@ class AppRoutingBoard(QFrame):
         muted = bool(s.get("muted", False))
 
         card = QFrame(parent)
+        card.setMinimumWidth(0)
+        card.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         card.setStyleSheet(
             f"QFrame {{ background-color: {BG_CARD}; border: 1px solid {BORDER_SUBTLE}; border-radius: 7px; }}"
         )
@@ -1366,10 +1605,11 @@ class AppRoutingBoard(QFrame):
 
         btn_m = QPushButton("Unmute" if muted else "Mute", card)
         btn_m.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_m.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         btn_m.setFixedHeight(20)
         if muted:
             btn_m.setStyleSheet(
-                f"QPushButton {{ background-color: {DANGER}; color: #FFFFFF; border: none; border-radius: 4px; padding: 1px 6px; font-size: 9px; font-weight: 700; }}"
+                f"QPushButton {{ background-color: {qss_gradient('#DC2626', '#F43F5E')}; color: #FFFFFF; border: none; border-radius: 4px; padding: 1px 6px; font-size: 9px; font-weight: 700; }}"
             )
         else:
             btn_m.setStyleSheet(
@@ -1387,27 +1627,36 @@ class AppRoutingBoard(QFrame):
         self._card_controls[sid] = (sl, play_ico)
         clay.addWidget(sl)
 
-        # Quick channel pills
-        pills = QHBoxLayout()
-        pills.setSpacing(2)
-        for ck, clbl in (("game", "Game"), ("chatRender", "Chat"), ("media", "Media"), ("aux", "Aux"), ("unassigned", "Def")):
+        # Quick channel pills (2-row responsive grid so nothing clips at narrow widths)
+        pills = QGridLayout()
+        pills.setContentsMargins(0, 0, 0, 0)
+        pills.setSpacing(3)
+        pill_specs = (
+            ("game", "Game", 0, 0, 1),
+            ("chatRender", "Chat", 0, 1, 1),
+            ("media", "Media", 0, 2, 1),
+            ("aux", "Aux", 1, 0, 1),
+            ("unassigned", "Default", 1, 1, 2),
+        )
+        for ck, clbl, r_i, c_i, c_span in pill_specs:
             active = cur_ch == ck
             col = ROLE_COLORS.get(ck, "#64748B")
+            c1, c2 = role_gradient_pair(ck, col)
             pb = QPushButton(clbl, card)
             pb.setCursor(Qt.CursorShape.PointingHandCursor)
             pb.setFixedHeight(20)
-            pb.setMinimumWidth(24)
+            pb.setMinimumWidth(0)
             if active:
                 pb.setStyleSheet(
-                    f"QPushButton {{ background-color: {col}; color: #0B0E14; border: none; border-radius: 4px; padding: 1px 2px; font-size: 9px; font-weight: 700; }}"
+                    f"QPushButton {{ background-color: {qss_gradient(c1, c2)}; color: #0B0E14; border: none; border-radius: 4px; padding: 1px 4px; font-size: 9px; font-weight: 700; }}"
                 )
             else:
                 pb.setStyleSheet(
-                    f"QPushButton {{ background-color: {BG_INSET}; color: {TEXT_MUTED}; border: 1px solid {BORDER_SUBTLE}; border-radius: 4px; padding: 1px 2px; font-size: 9px; font-weight: 600; }}"
+                    f"QPushButton {{ background-color: {BG_INSET}; color: {TEXT_MUTED}; border: 1px solid {BORDER_SUBTLE}; border-radius: 4px; padding: 1px 4px; font-size: 9px; font-weight: 600; }}"
                     f"QPushButton:hover {{ color: {TEXT_PRIMARY}; border-color: {col}; }}"
                 )
             pb.clicked.connect(lambda _c=False, s_id=sid, p_id=pid, nm=name, tgt=ck: self.routeRequested.emit(s_id, p_id, nm, tgt))
-            pills.addWidget(pb)
+            pills.addWidget(pb, r_i, c_i, 1, c_span)
         clay.addLayout(pills)
         return card
 
@@ -1487,30 +1736,31 @@ class _DraggableHeader(QWidget):
         super().__init__(parent)
         self._dragging = False
         self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setMinimumWidth(0)
+        if pid:
+            self.setToolTip(f"{display} (PID {pid}) — Drag to route")
+        else:
+            self.setToolTip(f"{display} — Drag to route")
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(6)
+        lay.setSpacing(5)
 
+        c1, c2 = role_gradient_pair("", badge_color)
         initial = (display[:1] or "?").upper()
         badge = QLabel(initial, self)
         badge.setFixedSize(20, 20)
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         badge.setFont(ui_font(9, bold=True))
         badge.setStyleSheet(
-            f"background-color: {badge_color}; color: #0B0E14; border-radius: 5px; border: none;"
+            f"background-color: {qss_gradient(c1, c2)}; color: #0B0E14; border-radius: 5px; border: none;"
         )
         lay.addWidget(badge)
 
-        lbl = QLabel(f"⋮⋮ {display}", self)
+        lbl = ElidedLabel(f"⋮⋮ {display}", self)
+        lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         lbl.setFont(ui_font(10, bold=True))
         lbl.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent; border: none;")
         lay.addWidget(lbl, stretch=1)
-
-        if pid:
-            plbl = QLabel(f"#{pid}", self)
-            plbl.setFont(ui_font(8, mono=True))
-            plbl.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent; border: none;")
-            lay.addWidget(plbl)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:

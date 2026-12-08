@@ -46,6 +46,8 @@ _CHANNELS = 2
 _FRAME_BYTES = _CHANNELS * 4  # float32 stereo = 8 bytes/frame
 _BLOCK_FRAMES = 1024
 _BLOCK_BYTES = _BLOCK_FRAMES * _FRAME_BYTES
+_CAP_BLOCK_FRAMES = 480  # 10 ms at 48 kHz; aligns cleanly with PipeWire 10/20ms quantums
+_CAP_BLOCK_BYTES = _CAP_BLOCK_FRAMES * _FRAME_BYTES
 
 
 class _PaSampleSpec(ctypes.Structure):
@@ -97,6 +99,8 @@ _STREAM_NOTIFY_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
 _STREAM_RW_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
 _CTX_SUB_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p)
 _SINK_INFO_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(_PaSinkInfo), ctypes.c_int, ctypes.c_void_p)
+_NULL_NOTIFY_CB = _STREAM_NOTIFY_CB()
+_NULL_RW_CB = _STREAM_RW_CB()
 
 _ROLE_SINK_NAMES = {
     VirtualAudioDevice.GAME.value: "OpenSonar_Game",
@@ -404,6 +408,10 @@ class _PlaybackChannelBridge:
             for st in (self.in_stream, self.out_stream):
                 if st:
                     try:
+                        lp.pa_stream_set_state_callback(st, _NULL_NOTIFY_CB, None)
+                        lp.pa_stream_set_moved_callback(st, _NULL_NOTIFY_CB, None)
+                        lp.pa_stream_set_read_callback(st, _NULL_RW_CB, None)
+                        lp.pa_stream_set_write_callback(st, _NULL_RW_CB, None)
                         lp.pa_stream_disconnect(st)
                         lp.pa_stream_unref(st)
                     except Exception:
@@ -428,7 +436,7 @@ class _CaptureChannelBridge:
 
         self.in_stream: int | None = None
         self._in_buf = np.zeros((0, _CHANNELS), dtype=np.float32)
-        self._out_q: queue.Queue[bytes | None] = queue.Queue(maxsize=8)
+        self._out_q: queue.Queue[bytes | None] = queue.Queue(maxsize=12)
         self._pw_proc: subprocess.Popen[bytes] | None = None
         self._writer_thread: threading.Thread | None = None
         self.failed = False
@@ -484,45 +492,14 @@ class _CaptureChannelBridge:
         if _is_forbidden_target(self.target_source) or self.target_source.endswith(".monitor"):
             return False
 
-        try:
-            self._pw_proc = subprocess.Popen(
-                [
-                    "pw-cat",
-                    "-p",
-                    "--raw",
-                    f"--rate={_SAMPLE_RATE}",
-                    f"--channels={_CHANNELS}",
-                    "--format=f32",
-                    "--latency=20ms",
-                    f"--properties=node.name={self._node_name} node.autoconnect=false node.virtual=true media.role=filter",
-                    "-",
-                ],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except Exception as exc:
-            logger.warning("pw-cat launch for mic DSP failed: %s", exc)
-            return False
-
-        self._writer_thread = threading.Thread(target=self._writer_loop, daemon=True)
-        self._writer_thread.start()
-        # Seed one silent frame so pw-cat registers its output ports immediately, then link to OpenSonar_Mic
-        try:
-            self._out_q.put_nowait(bytes(_BLOCK_BYTES))
-        except queue.Full:
-            pass
-        self._link_to_virtual_mic()
-
         lp = self.bridge._lp
         ml = self.bridge._ml
         ctx = self.bridge._ctx
         if not lp or not ml or not ctx:
-            self.stop()
             return False
 
         ss = _PaSampleSpec(_PA_SAMPLE_FLOAT32LE, _SAMPLE_RATE, _CHANNELS)
-        ba_rec = _PaBufferAttr(0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, _BLOCK_BYTES)
+        ba_rec = _PaBufferAttr(0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, _CAP_BLOCK_BYTES)
         flags = _PA_STREAM_DONT_MOVE | _PA_STREAM_ADJUST_LATENCY
 
         def _on_in_state(st: int, _ud: Any) -> None:
@@ -555,9 +532,9 @@ class _CaptureChannelBridge:
                     raw = ctypes.string_at(data.value, usable)
                     arr = np.frombuffer(raw, dtype=np.float32).reshape(-1, _CHANNELS)
                     self._in_buf = np.vstack([self._in_buf, arr]) if self._in_buf.shape[0] else arr.copy()
-                    while self._in_buf.shape[0] >= _BLOCK_FRAMES:
-                        blk = self._in_buf[:_BLOCK_FRAMES]
-                        self._in_buf = self._in_buf[_BLOCK_FRAMES:]
+                    while self._in_buf.shape[0] >= _CAP_BLOCK_FRAMES:
+                        blk = self._in_buf[:_CAP_BLOCK_FRAMES]
+                        self._in_buf = self._in_buf[_CAP_BLOCK_FRAMES:]
                         raw_rms = float(np.sqrt(np.mean(blk * blk)))
                         proc_mono = self.dsp.process(blk, gain_scale=1.0)
                         proc_rms = float(np.sqrt(np.mean(proc_mono * proc_mono)))
@@ -571,7 +548,7 @@ class _CaptureChannelBridge:
                             except Exception:
                                 pass
                         self._meter_tick += 1
-                        if self._meter_tick >= 2:
+                        if self._meter_tick >= 3:
                             self._meter_tick = 0
                             self.bridge.report_meter(VirtualAudioDevice.CHAT_CAPTURE.value, clamp(raw_rms * 3.0, 0.0, 1.0))
                             self.bridge.report_meter("micProcessed", clamp(proc_rms * 3.0, 0.0, 1.0))
@@ -581,6 +558,7 @@ class _CaptureChannelBridge:
         cb_read = _STREAM_RW_CB(_on_read)
         self._callbacks.extend([cb_in_st, cb_read])
 
+        # Connect capture input first so live mic frames are flowing before pw-cat registers outputs
         lp.pa_threaded_mainloop_lock(ml)
         try:
             pl_in = self.bridge._make_proplist("OpenSonar_DSP_In_chatCapture")
@@ -603,6 +581,38 @@ class _CaptureChannelBridge:
                 return False
         finally:
             lp.pa_threaded_mainloop_unlock(ml)
+
+        for _ in range(4):
+            try:
+                self._out_q.put_nowait(bytes(_CAP_BLOCK_BYTES))
+            except queue.Full:
+                break
+
+        try:
+            self._pw_proc = subprocess.Popen(
+                [
+                    "pw-cat",
+                    "-p",
+                    "--raw",
+                    f"--rate={_SAMPLE_RATE}",
+                    f"--channels={_CHANNELS}",
+                    "--format=f32",
+                    "--latency=40ms",
+                    f"--properties=node.name={self._node_name} node.autoconnect=false node.virtual=true media.role=filter",
+                    "-",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception as exc:
+            logger.warning("pw-cat launch for mic DSP failed: %s", exc)
+            self.stop()
+            return False
+
+        self._writer_thread = threading.Thread(target=self._writer_loop, daemon=True)
+        self._writer_thread.start()
+        self._link_to_virtual_mic()
         return True
 
     def stop(self) -> None:
@@ -612,6 +622,9 @@ class _CaptureChannelBridge:
         if lp and ml and self.in_stream:
             lp.pa_threaded_mainloop_lock(ml)
             try:
+                lp.pa_stream_set_state_callback(self.in_stream, _NULL_NOTIFY_CB, None)
+                lp.pa_stream_set_moved_callback(self.in_stream, _NULL_NOTIFY_CB, None)
+                lp.pa_stream_set_read_callback(self.in_stream, _NULL_RW_CB, None)
                 lp.pa_stream_disconnect(self.in_stream)
                 lp.pa_stream_unref(self.in_stream)
             except Exception:
@@ -1131,6 +1144,8 @@ class PulseStreamHelper:
             st, _cbs = item
             lp.pa_threaded_mainloop_lock(ml)
             try:
+                lp.pa_stream_set_read_callback(st, _NULL_RW_CB, None)
+                lp.pa_stream_set_write_callback(st, _NULL_RW_CB, None)
                 lp.pa_stream_disconnect(st)
                 lp.pa_stream_unref(st)
             except Exception:
@@ -1151,6 +1166,8 @@ class PulseStreamHelper:
                 lp.pa_threaded_mainloop_lock(ml)
                 for st, _cbs in items:
                     try:
+                        lp.pa_stream_set_read_callback(st, _NULL_RW_CB, None)
+                        lp.pa_stream_set_write_callback(st, _NULL_RW_CB, None)
                         lp.pa_stream_disconnect(st)
                         lp.pa_stream_unref(st)
                     except Exception:

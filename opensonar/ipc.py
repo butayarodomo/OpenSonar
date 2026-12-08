@@ -44,9 +44,13 @@ class SingleInstanceServer:
         on_show: Callable[[], None],
         on_quit: Callable[[], None],
         sock_path: Path | None = None,
+        on_status: Callable[[], str] | None = None,
+        on_upgrade_bg: Callable[[], None] | None = None,
     ) -> None:
         self._on_show = on_show
         self._on_quit = on_quit
+        self._on_status = on_status
+        self._on_upgrade_bg = on_upgrade_bg
         self.sock_path = Path(sock_path) if sock_path else default_socket_path()
         self._sock: socket.socket | None = None
         self._stop = threading.Event()
@@ -94,6 +98,13 @@ class SingleInstanceServer:
                 msg = conn.recv(256).decode("utf-8", errors="ignore").strip().upper()
                 if msg == "PING":
                     conn.sendall(b"PONG\n")
+                elif msg == "STATUS":
+                    st = self._on_status() if self._on_status else "GUI"
+                    conn.sendall((str(st or "GUI").strip() + "\n").encode("utf-8"))
+                elif msg == "UPGRADE_BG":
+                    conn.sendall(b"OK\n")
+                    if self._on_upgrade_bg:
+                        self._on_upgrade_bg()
                 elif msg == "SHOW":
                     conn.sendall(b"OK\n")
                     self._on_show()

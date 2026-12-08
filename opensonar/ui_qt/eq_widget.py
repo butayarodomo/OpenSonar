@@ -38,9 +38,11 @@ from .theme import (
     TEXT_PRIMARY,
     TEXT_SECONDARY,
     color_alpha,
+    qss_gradient,
+    role_gradient_pair,
     ui_font,
 )
-from .widgets import SonarHorizontalSlider, SonarToggleSwitch, _ctrl_or_alt_held
+from .widgets import ElidedComboBox, SonarHorizontalSlider, SonarToggleSwitch, _ctrl_or_alt_held
 
 FILTER_TYPE_LABELS: list[tuple[str, str]] = [
     (FilterType.PEAKING_EQ.value, "Peaking EQ"),
@@ -83,7 +85,7 @@ class _EQPlotCanvas(QWidget):
     def _plot_bounds(self) -> tuple[float, float, float, float]:
         w = max(280.0, float(self.width()))
         h = max(180.0, float(self.height()))
-        return 46.0, 18.0, w - 18.0, h - 28.0
+        return 46.0, 18.0, w - 22.0, h - 28.0
 
     def _freq_to_x(self, freq: float) -> float:
         x0, _y0, x1, _y1 = self._plot_bounds()
@@ -165,20 +167,24 @@ class _EQPlotCanvas(QWidget):
         w, h = float(self.width()), float(self.height())
         x0, y0, x1, y1 = self._plot_bounds()
 
-        # Plot surface background
+        # Plot surface gradient background
         p.setPen(QPen(QColor(BORDER_SUBTLE), 1.0))
-        p.setBrush(QColor("#111319"))
+        bg_grad = QLinearGradient(QPointF(0, 0), QPointF(0, h))
+        bg_grad.setColorAt(0.0, QColor("#10131C"))
+        bg_grad.setColorAt(1.0, QColor("#151927"))
+        p.setBrush(bg_grad)
         p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 8.0, 8.0)
 
         # Log frequency grid
         p.setFont(ui_font(8, mono=True))
         for f in (20, 30, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000):
             gx = self._freq_to_x(f)
-            p.setPen(QPen(QColor("#1E232E"), 1.0))
+            p.setPen(QPen(QColor("#1E2433"), 1.0))
             p.drawLine(QPointF(gx, y0), QPointF(gx, y1))
             lbl = f"{f // 1000}k" if f >= 1000 else str(f)
             p.setPen(QColor(TEXT_MUTED))
-            p.drawText(QRectF(gx - 18, y1 + 4, 36, 18), Qt.AlignmentFlag.AlignCenter, lbl)
+            lx = clamp(gx - 18.0, 2.0, max(2.0, w - 38.0))
+            p.drawText(QRectF(lx, y1 + 4, 36, 18), Qt.AlignmentFlag.AlignCenter, lbl)
 
         # dB horizontal grid
         for db in (-12, -6, 0, 6, 12):
@@ -249,8 +255,15 @@ class _EQPlotCanvas(QWidget):
                 p.setPen(QPen(color_alpha(line_hex, 55), 6.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
                 p.drawPath(line_path)
 
-                # Crisp main curve
-                p.setPen(QPen(QColor(line_hex), 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                # Crisp main curve with role gradient
+                if eq_on:
+                    c1, c2 = role_gradient_pair(self._role, accent)
+                    sgrad = QLinearGradient(QPointF(x0, 0), QPointF(x1, 0))
+                    sgrad.setColorAt(0.0, QColor(c1))
+                    sgrad.setColorAt(1.0, QColor(c2))
+                    p.setPen(QPen(sgrad, 2.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                else:
+                    p.setPen(QPen(QColor(line_hex), 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
                 p.drawPath(line_path)
 
         # Draw 10 filter handles
@@ -282,7 +295,7 @@ class _EQPlotCanvas(QWidget):
             if sel or hov:
                 active_badge_info = (nx, ny, idx, flt)
 
-        # Floating HUD badge for selected/hovered band
+        # Floating HUD badge for selected/hovered band (dynamic width prevents clipping)
         if active_badge_info is not None:
             bx, by, bidx, bflt = active_badge_info
             freq = float(bflt.get("frequency", 1000.0))
@@ -290,15 +303,15 @@ class _EQPlotCanvas(QWidget):
             qf = float(bflt.get("qFactor", 0.707))
             f_txt = f"{int(round(freq))}Hz" if freq < 1000 else f"{freq/1000:.2f}kHz"
             hud = f"B{bidx} · {f_txt} · {gain:+.1f}dB · Q {qf:.2f}"
-            bw = 190.0
+            p.setFont(ui_font(8, bold=True, mono=True))
+            bw = max(168.0, float(p.fontMetrics().horizontalAdvance(hud)) + 20.0)
             bh = 22.0
-            rx = clamp(bx + 14.0, x0 + 4.0, x1 - bw - 4.0)
-            ry = clamp(by - 28.0, y0 + 2.0, y1 - bh - 4.0)
+            rx = clamp(bx + 14.0, x0 + 4.0, max(x0 + 4.0, x1 - bw - 4.0))
+            ry = clamp(by - 28.0, y0 + 2.0, max(y0 + 2.0, y1 - bh - 4.0))
             p.setPen(QPen(QColor(BORDER_STRONG), 1.0))
             p.setBrush(color_alpha("#181B22", 230))
             p.drawRoundedRect(QRectF(rx, ry, bw, bh), 5.0, 5.0)
             p.setPen(QColor(TEXT_PRIMARY))
-            p.setFont(ui_font(8, bold=True, mono=True))
             p.drawText(QRectF(rx, ry, bw, bh), Qt.AlignmentFlag.AlignCenter, hud)
 
         p.end()
@@ -331,6 +344,7 @@ class ParametricEQWidget(QFrame):
         hint = QLabel("Drag nodes to adjust Frequency & Gain  •  Hold Ctrl+Scroll on node to adjust Q-Factor", self)
         hint.setFont(ui_font(9))
         hint.setStyleSheet(f"color: {TEXT_MUTED};")
+        hint.setWordWrap(True)
         tcol.addWidget(lbl)
         tcol.addWidget(hint)
         head.addLayout(tcol, stretch=1)
@@ -381,9 +395,10 @@ class ParametricEQWidget(QFrame):
         tl = QLabel("Filter Type", insp)
         tl.setFont(ui_font(8))
         tl.setStyleSheet(f"color: {TEXT_MUTED};")
-        self.cmb_type = QComboBox(insp)
+        self.cmb_type = ElidedComboBox(insp)
         self.cmb_type.addItems([lbl for _val, lbl in FILTER_TYPE_LABELS])
-        self.cmb_type.setMinimumWidth(115)
+        self.cmb_type.setMinimumWidth(108)
+        self.cmb_type.setMaximumWidth(155)
         self.cmb_type.currentTextChanged.connect(lambda _t: self._on_inspector_change())
         tbox.addWidget(tl)
         tbox.addWidget(self.cmb_type)
@@ -432,6 +447,7 @@ class ParametricEQWidget(QFrame):
     def select_band(self, band_idx: int) -> None:
         self._selected_band = max(1, min(10, int(band_idx)))
         accent = ROLE_COLORS.get(self.role, SONAR_BLUE)
+        c1, c2 = role_gradient_pair(self.role, accent)
         eq = self._config.get("parametricEQ", {})
         for idx, btn in self._band_btns.items():
             flt = eq.get(f"filter{idx}", {})
@@ -440,7 +456,7 @@ class ParametricEQWidget(QFrame):
             btn.setText(lbl)
             if idx == self._selected_band:
                 btn.setStyleSheet(
-                    f"QPushButton {{ background-color: {accent}; color: #0B0E14; border: none; "
+                    f"QPushButton {{ background-color: {qss_gradient(c1, c2)}; color: #090D16; border: none; "
                     f"border-radius: 5px; font-size: 11px; font-weight: 700; }}"
                 )
             else:

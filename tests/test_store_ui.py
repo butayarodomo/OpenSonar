@@ -320,15 +320,19 @@ class TestStoreAndPureNativeUI(unittest.TestCase):
             on_show=lambda: events.append("SHOW"),
             on_quit=lambda: events.append("QUIT"),
             sock_path=sock_path,
+            on_status=lambda: "HEADLESS",
+            on_upgrade_bg=lambda: events.append("UPGRADE_BG"),
         )
         self.assertTrue(srv.start())
         try:
             self.assertEqual(send_ipc_command("PING", sock_path=sock_path), "PONG")
+            self.assertEqual(send_ipc_command("STATUS", sock_path=sock_path), "HEADLESS")
+            self.assertEqual(send_ipc_command("UPGRADE_BG", sock_path=sock_path), "OK")
             self.assertEqual(send_ipc_command("SHOW", sock_path=sock_path), "OK")
             self.assertEqual(send_ipc_command("QUIT", sock_path=sock_path), "OK")
             import time
             time.sleep(0.05)
-            self.assertEqual(events, ["SHOW", "QUIT"])
+            self.assertEqual(events, ["UPGRADE_BG", "SHOW", "QUIT"])
         finally:
             srv.stop()
             self.assertIsNone(send_ipc_command("PING", sock_path=sock_path, timeout=0.15))
@@ -354,6 +358,144 @@ class TestStoreAndPureNativeUI(unittest.TestCase):
                 self.assertEqual(os.environ.get("XAUTHORITY"), str(xauth))
         finally:
             ws.close()
+
+    def test_background_headless_upgrades_to_gui_on_display_or_show(self):
+        import opensonar.app as app_mod
+
+        sock_path = Path(self.tmp.name) / "upgrade-open-sonar.sock"
+        db_path = Path(self.tmp.name) / "upgrade.db"
+        display_state = {"ready": False}
+        run_calls = []
+
+        class FakeApp:
+            def run(self, start_hidden=False):
+                run_calls.append(bool(start_hidden))
+                return 0
+
+        def fake_ensure_display(wait_seconds=0.0):
+            return display_state["ready"]
+
+        def flip_display():
+            import time
+            time.sleep(0.1)
+            display_state["ready"] = True
+            send_ipc_command("UPGRADE_BG", sock_path=sock_path, timeout=0.4)
+
+        import threading
+        t = threading.Thread(target=flip_display, daemon=True)
+        t.start()
+        with patch.object(app_mod, "_ensure_display_env", side_effect=fake_ensure_display), patch.object(
+            app_mod, "send_ipc_command", return_value=None
+        ), patch.object(
+            app_mod, "_create_ui_app", return_value=(FakeApp(), "qt")
+        ), patch(
+            "opensonar.ipc.default_socket_path", return_value=sock_path
+        ), patch.object(
+            app_mod.AudioManager, "start_virtual_bridge", return_value={"bridgeActive": True, "channels": {}}
+        ):
+            rc = app_mod.main(["--background", "--db", str(db_path)])
+        t.join(timeout=2.0)
+        self.assertEqual(rc, 0)
+        self.assertEqual(run_calls, [True])
+
+    def test_qt_layout_no_horizontal_overflow_or_text_clipping(self):
+        from PyQt6.QtWidgets import QLabel, QPushButton
+        from opensonar.ui_qt.main_window import OpenSonarQtApp
+        from opensonar.ui_qt.widgets import ElidedButton, ElidedLabel
+
+        fake_sessions = [
+            {
+                "id": "101",
+                "pid": 1234,
+                "name": "Counter-Strike 2 Global Offensive Client",
+                "displayName": "Counter-Strike 2 Global Offensive Client",
+                "volume": 0.85,
+                "muted": False,
+                "deviceId": "OpenSonar_Game",
+                "deviceName": "OpenSonar_Game",
+                "channel": "game",
+                "canMoveStream": True,
+            },
+            {
+                "id": "102",
+                "pid": 2345,
+                "name": "Discord Voice Engine Stereo",
+                "displayName": "Discord Voice Engine Stereo",
+                "volume": 0.9,
+                "muted": False,
+                "deviceId": "OpenSonar_Chat",
+                "deviceName": "OpenSonar_Chat",
+                "channel": "chatRender",
+                "canMoveStream": True,
+            },
+            {
+                "id": "103",
+                "pid": 3456,
+                "name": "Brave Browser Media Playback",
+                "displayName": "Brave Browser Media Playback",
+                "volume": 1.0,
+                "muted": False,
+                "deviceId": "OpenSonar_Media",
+                "deviceName": "OpenSonar_Media",
+                "channel": "media",
+                "canMoveStream": True,
+            },
+        ]
+        fake_devices = [
+            AudioDeviceInfo(id="alsa_out.headset", name="Baseus BA01 Wireless Stereo Headset", data_flow="render", is_default=True),
+            AudioDeviceInfo(id="alsa_out.hdmi", name="Built-in Digital Stereo HDMI Monitor", data_flow="render"),
+            AudioDeviceInfo(id="alsa_in.mic", name="Built-in Audio Analog Stereo Microphone", data_flow="capture", channels=1, is_default=True),
+        ]
+        with patch.object(self.audio.backend, "list_sessions", return_value=fake_sessions), patch.object(
+            self.audio.backend, "list_devices", return_value=fake_devices
+        ), patch.object(
+            self.audio.backend, "get_active_audio_activity", return_value={"channels": {}, "sessions": set()}
+        ), patch("opensonar.ui_qt.main_window.PulsePeakMeter"):
+            ui = OpenSonarQtApp(self.store, self.audio, allow_background=True)
+            try:
+                ui.root.show()
+                ui.app.processEvents()
+                for w_sz, h_sz in ((1220, 740), (960, 620)):
+                    ui.root.resize(w_sz, h_sz)
+                    for tab in ("mixer", "game", "chatCapture", "settings"):
+                        ui.switch_tab(tab)
+                        if tab == "mixer":
+                            ui._set_mode("classic")
+                        ui.app.processEvents()
+                        self.assertEqual(
+                            ui.scroll.horizontalScrollBar().maximum(),
+                            0,
+                            f"Horizontal overflow at {w_sz}x{h_sz} on tab={tab}",
+                        )
+                        for lbl in ui.root.findChildren(QLabel):
+                            if not lbl.isVisible() or isinstance(lbl, ElidedLabel) or lbl.wordWrap():
+                                continue
+                            txt = lbl.text().strip()
+                            if txt:
+                                self.assertLessEqual(
+                                    lbl.fontMetrics().horizontalAdvance(txt),
+                                    lbl.contentsRect().width() + 2,
+                                    f"Label clipped at {w_sz}x{h_sz} ({tab}): {txt!r}",
+                                )
+                        for btn in ui.root.findChildren(QPushButton):
+                            if not btn.isVisible() or isinstance(btn, ElidedButton):
+                                continue
+                            if btn.text().strip():
+                                self.assertGreaterEqual(
+                                    btn.width(),
+                                    btn.sizeHint().width() - 2,
+                                    f"Button clipped at {w_sz}x{h_sz} ({tab}): {btn.text()!r}",
+                                )
+                    ui.switch_tab("mixer")
+                    ui._set_mode("stream")
+                    ui.app.processEvents()
+                    self.assertEqual(
+                        ui.scroll.horizontalScrollBar().maximum(),
+                        0,
+                        f"Horizontal overflow at {w_sz}x{h_sz} on Streamer mixer",
+                    )
+            finally:
+                ui.close()
 
     def test_tkinter_fallback_ui_smoke(self):
         fake_sessions = [

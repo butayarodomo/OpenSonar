@@ -6,14 +6,14 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Callable
 
-from ..models import clamp
+from ..models import clamp, fader_dot_rgb
 
-BG = "#0b0e14"
-SIDEBAR_BG = "#10151e"
-PANEL = "#121824"
-CARD = "#171f2d"
-INPUT_BG = "#0e131c"
-BORDER = "#253042"
+BG = "#0e1018"
+SIDEBAR_BG = "#0b0d14"
+PANEL = "#121520"
+CARD = "#191d2b"
+INPUT_BG = "#11141e"
+BORDER = "#283044"
 TEXT = "#f1f5f9"
 MUTED = "#94a3b8"
 ACCENT = "#ff6b1a"
@@ -300,7 +300,7 @@ class VerticalFaderStrip(tk.Frame):
         self.lbl_pct.pack(pady=(2, 4))
 
         h = 122 if compact else 156
-        self.canvas = tk.Canvas(self, width=54, height=h, bg=CARD, highlightthickness=0, cursor="sb_v_double_arrow")
+        self.canvas = tk.Canvas(self, width=64, height=h, bg=CARD, highlightthickness=0, cursor="sb_v_double_arrow")
         self.canvas.pack(pady=2)
         self.canvas.bind("<Button-1>", self._on_pointer)
         self.canvas.bind("<B1-Motion>", self._on_pointer)
@@ -388,15 +388,46 @@ class VerticalFaderStrip(tk.Frame):
         self._meter = lvl
         self._redraw_meter_only()
 
+    @staticmethod
+    def _dot_hex(t: float) -> str:
+        r, g, b = fader_dot_rgb(t)
+        return f"#{r:02x}{g:02x}{b:02x}"
+
     def _redraw_meter_only(self) -> None:
         c = self.canvas
         c.delete("meter")
         top, bot = self._y_bounds()
-        c.create_rectangle(39, top, 46, bot, fill=INPUT_BG, outline="", tags="meter")
-        if self._meter > 0.01 and not self._muted:
-            fill_y = bot - self._meter * (bot - top)
-            mcol = DANGER if self._meter > 0.88 else (WARN if self._meter > 0.7 else OK)
-            c.create_rectangle(39, fill_y, 46, bot, fill=mcol, outline="", tags="meter")
+        span = max(1.0, bot - top)
+        cx = 20.0
+        bar_x0, bar_x1 = 13.0, 27.0
+        n_dots = 16
+        r = 2.4
+        c.create_oval(bar_x0, top - 6, bar_x1, top + 6, fill="#232430", outline="#383b4a", tags="meter")
+        c.create_oval(bar_x0, bot - 6, bar_x1, bot + 6, fill="#232430", outline="#383b4a", tags="meter")
+        c.create_rectangle(bar_x0, top, bar_x1, bot, fill="#232430", outline="#383b4a", tags="meter")
+        c.create_rectangle(bar_x0 + 2, top - 2, bar_x1 - 2, bot + 2, fill="#14151d", outline="", tags="meter")
+
+        eff_m = (0.0 if (self._muted or self._volume <= 0.01) else self._meter) * self._volume
+        has_live = (not self._muted) and self._meter > 0.01
+        denom = float(max(1, n_dots - 1))
+        for i in range(n_dots):
+            frac = i / denom
+            dy = bot - frac * span
+            in_vol = (self._volume > 0.01) and (frac <= self._volume + 0.025)
+            if self._muted:
+                col = "#4c5363" if in_vol else "#2b303c"
+            elif not in_vol:
+                col = "#788292"
+            elif has_live:
+                if eff_m >= (frac - 0.03):
+                    col = self._dot_hex(frac)
+                else:
+                    r_d, g_d, b_d = (max(24, c // 2) for c in fader_dot_rgb(frac))
+                    col = f"#{r_d:02x}{g_d:02x}{b_d:02x}"
+            else:
+                col = self._dot_hex(frac)
+            c.create_oval(cx - r, dy - r, cx + r, dy + r, fill=col, outline="", tags="meter")
+        c.tag_raise("handle")
 
     def _redraw(self) -> None:
         self.lbl_pct.configure(text=f"{int(round(self._volume * 100))}%")
@@ -413,14 +444,29 @@ class VerticalFaderStrip(tk.Frame):
         c = self.canvas
         c.delete("all")
         top, bot = self._y_bounds()
-        tx = 20
-        c.create_line(tx, top, tx, bot, fill=INPUT_BG, width=8, capstyle="round")
-        ky = bot - self._volume * (bot - top)
-        fill_col = "#525e72" if self._muted else self.color
-        c.create_line(tx, bot, tx, ky, fill=fill_col, width=8, capstyle="round")
-        c.create_rectangle(tx - 11, ky - 7, tx + 11, ky + 7, fill="#eef2f8", outline=fill_col, width=2)
-        c.create_line(tx - 6, ky, tx + 6, ky, fill=BG, width=2)
         self._redraw_meter_only()
+        ky = bot - self._volume * (bot - top)
+        xt, xk, xr = 24.0, 31.0, 56.0
+        half_h = 8.0
+        c.create_polygon(
+            xt, ky,
+            xk, ky - half_h,
+            xr, ky - half_h,
+            xr, ky + half_h,
+            xk, ky + half_h,
+            fill="#252834",
+            outline="#45495c",
+            width=1,
+            tags="handle",
+        )
+        c.create_text(
+            (xk + xr) / 2.0,
+            ky,
+            text=str(int(round(self._volume * 100))),
+            fill="#656d7e" if self._muted else "#a0a9ba",
+            font=FONT_TINY,
+            tags="handle",
+        )
 
 
 class ChatMixBalanceCanvas(tk.Frame):

@@ -142,7 +142,10 @@ def main(argv: list[str] | None = None) -> int:
     if not args.headless:
         if args.background:
             if send_ipc_command("PING", timeout=0.35) == "PONG":
-                logger.info("OpenSonar is already running in background")
+                status = send_ipc_command("STATUS", timeout=0.35) or "GUI"
+                if status.upper() == "HEADLESS" and _ensure_display_env(wait_seconds=0.0):
+                    send_ipc_command("UPGRADE_BG", timeout=0.45)
+                logger.info("OpenSonar is already running in background (%s)", status)
                 return 0
         else:
             if send_ipc_command("SHOW", timeout=0.45) == "OK":
@@ -159,29 +162,78 @@ def main(argv: list[str] | None = None) -> int:
         bridge_ready_all = bool(st.get("bridgeActive")) and len(chans) == 5 and all(c.get("bridgeReady") for c in chans.values())
     logger.info("OpenSonar v%s pure native engine started", __version__)
 
-    if not args.headless:
-        # When launched from systemd --user at boot, wait briefly for Wayland/X11 socket & export env vars
-        display_ok = _ensure_display_env(wait_seconds=15.0 if args.background else 1.5)
+    explicit_headless = bool(args.headless)
+    start_hidden = bool(args.background)
+    display_ok = False
+    if not explicit_headless:
+        # Check briefly for display on boot without delaying headless audio readiness,
+        # and auto-upgrade to GUI+Tray as soon as the desktop session appears.
+        display_ok = _ensure_display_env(wait_seconds=2.5 if args.background else 1.5)
         if not display_ok:
-            logger.warning("No graphical display detected; continuing in background audio engine mode")
-            args.headless = True
+            logger.warning("No graphical display detected yet; running background audio engine (will attach tray/GUI when desktop starts)")
 
-    if args.headless:
+    if explicit_headless or not display_ok:
         headless_stop = threading.Event()
+        upgrade_state = {"gui": False, "show": False, "quit": False}
+
+        def _on_headless_show() -> None:
+            upgrade_state["gui"] = True
+            upgrade_state["show"] = True
+            headless_stop.set()
+
+        def _on_headless_upgrade_bg() -> None:
+            upgrade_state["gui"] = True
+            headless_stop.set()
+
+        def _on_headless_quit() -> None:
+            upgrade_state["quit"] = True
+            headless_stop.set()
+
         headless_ipc = SingleInstanceServer(
-            on_show=lambda: None,
-            on_quit=headless_stop.set,
+            on_show=_on_headless_show,
+            on_quit=_on_headless_quit,
+            on_status=lambda: "HEADLESS",
+            on_upgrade_bg=_on_headless_upgrade_bg,
         )
         headless_ipc.start()
+
+        if autostart_bridge and not bridge_ready_all:
+            def _headless_bridge_retry() -> None:
+                for _ in range(12):
+                    if headless_stop.wait(1.0) or upgrade_state["quit"] or upgrade_state["gui"]:
+                        return
+                    try:
+                        st_r = audio.start_virtual_bridge()
+                    except Exception:
+                        return
+                    chans_r = (st_r.get("channels") or {}) if isinstance(st_r, dict) else {}
+                    if st_r.get("bridgeActive") and len(chans_r) == 5 and all(c.get("bridgeReady") for c in chans_r.values()):
+                        return
+
+            threading.Thread(target=_headless_bridge_retry, daemon=True).start()
+
         try:
-            while not headless_stop.wait(0.5):
-                pass
+            while not headless_stop.wait(2.0):
+                if not explicit_headless and _ensure_display_env(wait_seconds=0.0):
+                    # Wait briefly after Wayland/X11 socket appears so compositor outputs & tray finish init
+                    if not headless_stop.wait(1.5):
+                        upgrade_state["gui"] = True
+                    break
         except KeyboardInterrupt:
-            pass
+            upgrade_state["quit"] = True
+
         headless_ipc.stop()
-        audio.shutdown()
-        store.close()
-        return 0
+        if upgrade_state["quit"] or not upgrade_state["gui"]:
+            audio.shutdown()
+            store.close()
+            return 0
+        if not _ensure_display_env(wait_seconds=2.0):
+            logger.warning("Display still unavailable; shutting down cleanly")
+            audio.shutdown()
+            store.close()
+            return 0
+        start_hidden = not upgrade_state["show"]
+        logger.info("Graphical display detected; attaching OpenSonar desktop studio (hidden=%s)", start_hidden)
 
     cleaned = threading.Event()
     ipc_server_holder: list[SingleInstanceServer] = []
@@ -218,10 +270,12 @@ def main(argv: list[str] | None = None) -> int:
     if autostart_bridge and not bridge_ready_all:
         def _boot_bridge_retry() -> None:
             for _ in range(12):
-                if cleaned.is_set():
+                if cleaned.wait(1.0):
                     return
-                time.sleep(1.0)
-                st = audio.start_virtual_bridge()
+                try:
+                    st = audio.start_virtual_bridge()
+                except Exception:
+                    return
                 chans = (st.get("channels") or {}) if isinstance(st, dict) else {}
                 if st.get("bridgeActive") and len(chans) == 5 and all(c.get("bridgeReady") for c in chans.values()):
                     if active_ui == "qt":
@@ -233,13 +287,13 @@ def main(argv: list[str] | None = None) -> int:
 
         threading.Thread(target=_boot_bridge_retry, daemon=True).start()
 
-    ipc = SingleInstanceServer(on_show=_show_window, on_quit=_quit_app)
+    ipc = SingleInstanceServer(on_show=_show_window, on_quit=_quit_app, on_status=lambda: "GUI")
     if ipc.start():
         ipc_server_holder.append(ipc)
     if active_ui == "tk":
         _start_tray_icon(_show_window, _quit_app)
 
-    rc = app.run(start_hidden=bool(args.background))
+    rc = app.run(start_hidden=start_hidden)
     _cleanup()
     return rc
 

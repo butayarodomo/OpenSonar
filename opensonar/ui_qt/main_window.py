@@ -64,10 +64,15 @@ from .theme import (
     build_qss,
     draw_vector_icon,
     make_icon,
+    qss_gradient,
+    role_gradient_pair,
     ui_font,
 )
 from .widgets import (
     AppRoutingBoard,
+    ElidedButton,
+    ElidedComboBox,
+    ElidedLabel,
     SegmentedBar,
     SonarArcKnob,
     SonarChatMixWidget,
@@ -257,8 +262,12 @@ class OpenSonarQtApp:
 
         self._build_shell()
         self._tray: QSystemTrayIcon | None = None
+        self._tray_menu: QMenu | None = None
+        self._tray_retries = 0
         if self._allow_background:
             self._setup_tray()
+            if self._tray is None:
+                QTimer.singleShot(2500, self._retry_setup_tray)
         self.refresh_all_state()
         self._meter_timer.start()
         self._anim_timer.start()
@@ -267,13 +276,21 @@ class OpenSonarQtApp:
         self._activity_thread = threading.Thread(target=self._activity_poll_loop, daemon=True)
         self._activity_thread.start()
 
+    def _retry_setup_tray(self) -> None:
+        if self._closed or not self._allow_background or self._tray is not None:
+            return
+        self._setup_tray()
+        self._tray_retries += 1
+        if self._tray is None and self._tray_retries < 8:
+            QTimer.singleShot(2500, self._retry_setup_tray)
+
     def _setup_tray(self) -> None:
         try:
-            if not QSystemTrayIcon.isSystemTrayAvailable():
+            if self._tray is not None or not QSystemTrayIcon.isSystemTrayAvailable():
                 return
             tray = QSystemTrayIcon(self._win_icon, self.app)
             tray.setToolTip(f"{__app_name__} v{__version__} — Running in background")
-            menu = QMenu()
+            menu = QMenu(self.root)
             act_open = QAction("Open OpenSonar", menu)
             act_open.triggered.connect(self.show_window)
             act_sinks = QAction("Refresh Virtual Sinks", menu)
@@ -291,9 +308,11 @@ class OpenSonarQtApp:
                 else None
             )
             tray.show()
+            self._tray_menu = menu
             self._tray = tray
         except Exception:
             self._tray = None
+            self._tray_menu = None
 
     # ------------------------------------------------------------------ SteelSeries GG Shell
     def _build_shell(self) -> None:
@@ -379,8 +398,8 @@ class OpenSonarQtApp:
         ver_lbl = QLabel(f"v{__version__}", top_hdr)
         ver_lbl.setFont(ui_font(8, bold=True, mono=True))
         ver_lbl.setStyleSheet(
-            f"background-color: {BG_ELEVATED}; color: {SS_ORANGE}; border: 1px solid {BORDER_SUBTLE}; "
-            f"border-radius: 4px; padding: 1px 4px;"
+            f"background-color: {qss_gradient('rgba(255, 30, 122, 0.20)', 'rgba(255, 154, 0, 0.20)')}; color: #FF8B54; "
+            f"border: 1px solid rgba(255, 107, 43, 0.45); border-radius: 4px; padding: 1px 5px;"
         )
         brand_box.addWidget(sonar_lbl)
         brand_box.addWidget(ver_lbl)
@@ -484,7 +503,7 @@ class OpenSonarQtApp:
         foot.setObjectName("FooterBar")
         flay = QHBoxLayout(foot)
         flay.setContentsMargins(16, 6, 16, 6)
-        self.lbl_toast = QLabel("Ready — OpenSonar Linux Native Engine (SteelSeries GG Sonar Layout)", foot)
+        self.lbl_toast = ElidedLabel("Ready — OpenSonar Linux Native Engine (SteelSeries GG Sonar Layout)", foot)
         self.lbl_toast.setFont(ui_font(9))
         self.lbl_toast.setStyleSheet(f"color: {TEXT_SECONDARY};")
         lbl_sig = QLabel("PipeWire / PulseAudio Pure Native DSP", foot)
@@ -591,7 +610,7 @@ class OpenSonarQtApp:
             b_lay.addLayout(bh)
 
             row_f = QHBoxLayout()
-            row_f.setSpacing(4)
+            row_f.setSpacing(6)
             for rkey, rlbl in strips:
                 st = SonarFaderStrip(
                     rkey,
@@ -638,21 +657,26 @@ class OpenSonarQtApp:
 
         top_row = QHBoxLayout()
         top_row.setSpacing(8)
+        c1_g, c2_g = role_gradient_pair("game")
         self.lbl_chan_badge = QLabel("GAME", hero)
         self.lbl_chan_badge.setFont(ui_font(10, bold=True))
         self.lbl_chan_badge.setStyleSheet(
-            f"background-color: {ROLE_COLORS['game']}; color: #091018; border-radius: 6px; padding: 5px 12px;"
+            f"background-color: {qss_gradient(c1_g, c2_g)}; color: #091018; border-radius: 6px; padding: 5px 12px;"
         )
         top_row.addWidget(self.lbl_chan_badge)
 
-        self.btn_chan_preset = QPushButton("Preset: Flat (Reference)  (360) ▾", hero)
+        self.btn_chan_preset = ElidedButton("Preset: Flat (Reference)  (360) ▾", hero)
         self.btn_chan_preset.setObjectName("AccentBtn")
+        self.btn_chan_preset.setMinimumWidth(160)
+        self.btn_chan_preset.setMaximumWidth(320)
+        self.btn_chan_preset.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.btn_chan_preset.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_chan_preset.clicked.connect(self._open_preset_modal)
         top_row.addWidget(self.btn_chan_preset)
 
         self.btn_chan_fav = QPushButton("☆", hero)
-        self.btn_chan_fav.setFixedWidth(34)
+        self.btn_chan_fav.setFixedSize(34, 30)
+        self.btn_chan_fav.setStyleSheet("padding: 0px; font-size: 14px;")
         self.btn_chan_fav.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_chan_fav.setToolTip("Pin / Unpin preset to Quick Favorites")
         self.btn_chan_fav.clicked.connect(self._toggle_current_favorite)
@@ -692,9 +716,9 @@ class OpenSonarQtApp:
         out_lbl = QLabel("Physical Output:", hero)
         out_lbl.setFont(ui_font(9))
         out_lbl.setStyleSheet(f"color: {TEXT_MUTED};")
-        self.cmb_chan_device = QComboBox(hero)
-        self.cmb_chan_device.setMinimumWidth(190)
-        self.cmb_chan_device.setMaximumWidth(260)
+        self.cmb_chan_device = ElidedComboBox(hero)
+        self.cmb_chan_device.setMinimumWidth(140)
+        self.cmb_chan_device.setMaximumWidth(230)
         self.cmb_chan_device.currentIndexChanged.connect(self._on_chan_device_combo)
         qrow.addWidget(out_lbl)
         qrow.addWidget(self.cmb_chan_device)
@@ -792,38 +816,36 @@ class OpenSonarQtApp:
 
         mic_accent = ROLE_COLORS["chatCapture"]
 
-        # Header Preset Card
+        # Header Preset Card (2 clean rows matching Channel View so nothing clips at narrow widths)
         hdr = QFrame(self.view_mic)
         hdr.setObjectName("Card")
-        hlay = QHBoxLayout(hdr)
-        hlay.setContentsMargins(14, 10, 14, 10)
-        hlay.setSpacing(8)
+        hvlay = QVBoxLayout(hdr)
+        hvlay.setContentsMargins(14, 12, 14, 12)
+        hvlay.setSpacing(10)
 
+        hrow1 = QHBoxLayout()
+        hrow1.setSpacing(8)
+        c1_m, c2_m = role_gradient_pair("chatCapture", mic_accent)
         badge = QLabel("MICROPHONE", hdr)
         badge.setFont(ui_font(10, bold=True))
-        badge.setStyleSheet(f"background-color: {mic_accent}; color: #FFFFFF; border-radius: 6px; padding: 5px 12px;")
-        hlay.addWidget(badge)
+        badge.setStyleSheet(
+            f"background-color: {qss_gradient(c1_m, c2_m)}; color: #FFFFFF; border-radius: 6px; padding: 5px 12px;"
+        )
+        hrow1.addWidget(badge)
 
-        self.btn_mic_preset = QPushButton("Mic Preset ▾", hdr)
+        self.btn_mic_preset = ElidedButton("Mic Preset ▾", hdr)
         self.btn_mic_preset.setObjectName("AccentBtn")
+        self.btn_mic_preset.setMinimumWidth(160)
+        self.btn_mic_preset.setMaximumWidth(320)
+        self.btn_mic_preset.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.btn_mic_preset.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_mic_preset.clicked.connect(self._open_preset_modal)
-        hlay.addWidget(self.btn_mic_preset)
+        hrow1.addWidget(self.btn_mic_preset)
 
         self.sw_mic_en = SonarToggleSwitch("Mic DSP Active", checked=True, accent=mic_accent, parent=hdr)
         self.sw_mic_en.toggled.connect(self._on_mic_global_toggle)
-        hlay.addWidget(self.sw_mic_en)
-
-        mic_dev_lbl = QLabel("Physical Mic:", hdr)
-        mic_dev_lbl.setFont(ui_font(9))
-        mic_dev_lbl.setStyleSheet(f"color: {TEXT_MUTED};")
-        self.cmb_mic_device = QComboBox(hdr)
-        self.cmb_mic_device.setMinimumWidth(170)
-        self.cmb_mic_device.setMaximumWidth(240)
-        self.cmb_mic_device.currentIndexChanged.connect(self._on_mic_device_combo)
-        hlay.addWidget(mic_dev_lbl)
-        hlay.addWidget(self.cmb_mic_device)
-        hlay.addStretch(1)
+        hrow1.addWidget(self.sw_mic_en)
+        hrow1.addStretch(1)
 
         for label, cb in (
             ("Save Copy", self._save_preset_copy),
@@ -833,7 +855,27 @@ class OpenSonarQtApp:
             b = QPushButton(label, hdr)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.clicked.connect(cb)
-            hlay.addWidget(b)
+            hrow1.addWidget(b)
+        hvlay.addLayout(hrow1)
+
+        hrow2 = QHBoxLayout()
+        hrow2.setSpacing(8)
+        mic_sub = QLabel("Real-time ClearCast voice cleanup & 10-band mic EQ", hdr)
+        mic_sub.setFont(ui_font(9))
+        mic_sub.setStyleSheet(f"color: {TEXT_MUTED};")
+        hrow2.addWidget(mic_sub)
+        hrow2.addStretch(1)
+
+        mic_dev_lbl = QLabel("Physical Mic:", hdr)
+        mic_dev_lbl.setFont(ui_font(9))
+        mic_dev_lbl.setStyleSheet(f"color: {TEXT_MUTED};")
+        self.cmb_mic_device = ElidedComboBox(hdr)
+        self.cmb_mic_device.setMinimumWidth(180)
+        self.cmb_mic_device.setMaximumWidth(280)
+        self.cmb_mic_device.currentIndexChanged.connect(self._on_mic_device_combo)
+        hrow2.addWidget(mic_dev_lbl)
+        hrow2.addWidget(self.cmb_mic_device)
+        hvlay.addLayout(hrow2)
         lay.addWidget(hdr)
 
         # Split Row: ClearCast Noise Suite (Left) + Mic Test Studio (Right)
@@ -853,6 +895,8 @@ class OpenSonarQtApp:
 
         mgrid = QGridLayout()
         mgrid.setSpacing(8)
+        mgrid.setColumnStretch(0, 1)
+        mgrid.setColumnStretch(1, 1)
         self._mic_controls: dict[str, tuple[SonarToggleSwitch, SonarHorizontalSlider]] = {}
         mic_specs = [
             ("noiseCancelingState", "ClearCast Noise Cancellation", 0.0, 1.0, 0.05, "%"),
@@ -971,15 +1015,16 @@ class OpenSonarQtApp:
                 f"border: none; padding: 7px 4px; font-size: 10px; font-weight: {'700' if active else '600'}; }}"
                 f"QPushButton:hover {{ color: {TEXT_PRIMARY}; }}"
             )
+            c1, c2 = role_gradient_pair(key, accent)
             underline.setStyleSheet(
-                f"background-color: {accent if active else 'transparent'}; border-radius: 1px; border: none;"
+                f"background-color: {qss_gradient(c1, c2) if active else 'transparent'}; border-radius: 1px; border: none;"
             )
 
         for rkey, rbtn in self._rail_btns.items():
             is_act = (rkey == tab_key) or (rkey == "game" and tab_key in ("game", "chatRender", "media", "aux"))
             rbtn.setStyleSheet(
-                f"QPushButton {{ background-color: {BG_ELEVATED if is_act else 'transparent'}; "
-                f"border: 1px solid {SS_ORANGE if is_act else 'transparent'}; border-radius: 9px; }}"
+                f"QPushButton {{ background-color: {qss_gradient('rgba(255, 30, 122, 0.20)', 'rgba(255, 154, 0, 0.20)') if is_act else 'transparent'}; "
+                f"border: 1px solid {'#FF6B2B' if is_act else 'transparent'}; border-radius: 9px; }}"
                 f"QPushButton:hover {{ background-color: {BG_ELEVATED}; }}"
             )
 
@@ -1114,15 +1159,17 @@ class OpenSonarQtApp:
         active = bool(vs.get("bridgeActive")) or ready == total
         if active:
             self.btn_bridge_top.setText(f"● Sinks {ready}/{total}")
+            self.btn_bridge_top.setToolTip("PipeWire Virtual Sinks active — click to toggle")
             self.btn_bridge_top.setStyleSheet(
-                f"QPushButton {{ background-color: rgba(34, 197, 94, 0.14); color: #86EFAC; "
+                f"QPushButton {{ background-color: {qss_gradient('rgba(16, 185, 129, 0.20)', 'rgba(6, 182, 212, 0.20)')}; color: #86EFAC; "
                 f"border: 1px solid rgba(34, 197, 94, 0.45); border-radius: 6px; padding: 5px 9px; font-size: 11px; font-weight: 700; }}"
             )
             self.btn_rail_bridge.setIcon(make_icon("aux", OK, 18))
         else:
-            self.btn_bridge_top.setText(f"○ Activate Sinks ({ready}/{total})")
+            self.btn_bridge_top.setText(f"○ Sinks {ready}/{total}")
+            self.btn_bridge_top.setToolTip("Click to activate PipeWire Virtual Sinks")
             self.btn_bridge_top.setStyleSheet(
-                f"QPushButton {{ background-color: rgba(245, 158, 11, 0.14); color: {WARN}; "
+                f"QPushButton {{ background-color: {qss_gradient('rgba(245, 158, 11, 0.18)', 'rgba(255, 94, 43, 0.18)')}; color: {WARN}; "
                 f"border: 1px solid rgba(245, 158, 11, 0.45); border-radius: 6px; padding: 5px 9px; font-size: 11px; font-weight: 700; }}"
             )
             self.btn_rail_bridge.setIcon(make_icon("aux", WARN, 18))
@@ -1299,19 +1346,23 @@ class OpenSonarQtApp:
                 break
 
         accent = ROLE_COLORS.get(role, SONAR_BLUE)
+        c1, c2 = role_gradient_pair(role, accent)
         for c in picks:
             active = c["id"] == active_id
-            b = QPushButton(c["name"][:20], self.quick_chips_wrap)
+            b = ElidedButton(c["name"], self.quick_chips_wrap)
+            b.setMinimumWidth(44)
+            b.setMaximumWidth(145)
+            b.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             if active:
                 b.setStyleSheet(
-                    f"QPushButton {{ background-color: {accent}; color: #0B0E14; border: none; "
-                    f"border-radius: 5px; padding: 4px 10px; font-size: 11px; font-weight: 700; }}"
+                    f"QPushButton {{ background-color: {qss_gradient(c1, c2)}; color: #0B0E14; border: none; "
+                    f"border-radius: 5px; padding: 4px 7px; font-size: 10px; font-weight: 700; }}"
                 )
             else:
                 b.setStyleSheet(
                     f"QPushButton {{ background-color: {BG_INSET}; color: {TEXT_SECONDARY}; border: 1px solid {BORDER_SUBTLE}; "
-                    f"border-radius: 5px; padding: 4px 10px; font-size: 11px; font-weight: 600; }}"
+                    f"border-radius: 5px; padding: 4px 7px; font-size: 10px; font-weight: 600; }}"
                     f"QPushButton:hover {{ color: {TEXT_PRIMARY}; border-color: {accent}; }}"
                 )
             b.clicked.connect(lambda _c=False, cid=c["id"]: self._activate_preset_id(cid))
@@ -1322,13 +1373,14 @@ class OpenSonarQtApp:
         data = row["data"]
         role = self.active_role
         col = ROLE_COLORS.get(role, SS_ORANGE)
+        c1, c2 = role_gradient_pair(role, col)
         all_cfgs = self.store.list_configs(role)
 
         self._suppress_ui = True
         try:
             self.lbl_chan_badge.setText(ROLE_LABELS.get(role, role).upper())
             self.lbl_chan_badge.setStyleSheet(
-                f"background-color: {col}; color: #091018; border-radius: 6px; padding: 5px 12px;"
+                f"background-color: {qss_gradient(c1, c2)}; color: #091018; border-radius: 6px; padding: 5px 12px;"
             )
             self.sw_chan_en.setAccent(col)
             self.sw_chan_en.setChecked(bool(data.get("globalEnableState", True)), emit=False)
@@ -1812,6 +1864,8 @@ class OpenSonarQtApp:
         self._meter_timer.stop()
         self._anim_timer.stop()
         self._session_timer.stop()
+        if self._allow_background and self._tray is None:
+            self._setup_tray()
         if self.root.isVisible():
             self.root.hide()
         if self._tray is not None and not self._notified_bg:

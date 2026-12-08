@@ -89,6 +89,28 @@ def clamp(val: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, float(val)))
 
 
+def fader_dot_rgb(t: float) -> tuple[int, int, int]:
+    """Interpolate vertical magenta -> coral -> orange -> amber gradient for unified fader dots."""
+    stops = (
+        (0.00, (255, 18, 140)),
+        (0.35, (255, 68, 92)),
+        (0.70, (255, 126, 36)),
+        (1.00, (255, 182, 0)),
+    )
+    t = clamp(t, 0.0, 1.0)
+    for idx in range(len(stops) - 1):
+        t0, c0 = stops[idx]
+        t1, c1 = stops[idx + 1]
+        if t <= t1:
+            u = (t - t0) / max(1e-6, t1 - t0)
+            return (
+                int(round(c0[0] + (c1[0] - c0[0]) * u)),
+                int(round(c0[1] + (c1[1] - c0[1]) * u)),
+                int(round(c0[2] + (c1[2] - c0[2]) * u)),
+            )
+    return 255, 182, 0
+
+
 def default_eq_dict() -> dict[str, Any]:
     eq: dict[str, Any] = {"enabled": True}
     for idx, freq in enumerate(DEFAULT_EQ_FREQS, start=1):

@@ -6,7 +6,7 @@ import math
 from typing import Any
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPen, QRadialGradient
+from PyQt6.QtGui import QColor, QLinearGradient, QMouseEvent, QPainter, QPainterPath, QPen, QRadialGradient
 from PyQt6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from ..models import DEFAULT_SURROUND_CHANNELS, FormFactor, clamp
@@ -20,6 +20,7 @@ from .theme import (
     TEXT_PRIMARY,
     TEXT_SECONDARY,
     color_alpha,
+    role_gradient_pair,
     ui_font,
 )
 from .widgets import SegmentedBar, SonarHorizontalSlider, SonarToggleSwitch
@@ -46,7 +47,7 @@ class _SpatialRadarCanvas(QWidget):
         self._config: dict[str, Any] = {}
         self._accent = ROLE_COLORS["game"]
         self._drag_speaker: str | None = None
-        self.setFixedSize(252, 232)
+        self.setFixedSize(230, 218)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def set_state(self, cfg: dict[str, Any], accent: str) -> None:
@@ -60,9 +61,15 @@ class _SpatialRadarCanvas(QWidget):
     def _speaker_xy(self, key: str, info: dict[str, Any]) -> tuple[float, float]:
         cx, cy = self._center()
         deg = float(info.get("position", 0.0))
-        rad = math.radians(deg)
         gain = clamp(float(info.get("gain", 0.0)), -12.0, 12.0)
-        dist = 30.0 if key == "subWoofer" else (70.0 + gain * 1.65)
+        if key == "subWoofer":
+            # Place LFE below listener head by default to avoid overlapping C or YOU
+            sub_deg = 180.0 if abs(deg) < 1e-3 else deg
+            rad = math.radians(sub_deg)
+            dist = clamp(42.0 + gain * 0.9, 32.0, 56.0)
+            return cx + dist * math.sin(rad), cy - dist * math.cos(rad)
+        rad = math.radians(deg)
+        dist = clamp(72.0 + gain * 1.45, 58.0, 90.0)
         return cx + dist * math.sin(rad), cy - dist * math.cos(rad)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
@@ -89,7 +96,10 @@ class _SpatialRadarCanvas(QWidget):
         dy = cy - event.position().y()
         deg = math.degrees(math.atan2(dx, dy))
         dist = math.hypot(dx, dy)
-        gain = clamp((dist - 70.0) / 1.65, -12.0, 12.0) if self._drag_speaker != "subWoofer" else 0.0
+        if self._drag_speaker == "subWoofer":
+            gain = clamp((dist - 42.0) / 0.9, -12.0, 12.0)
+        else:
+            gain = clamp((dist - 72.0) / 1.45, -12.0, 12.0)
         self.speakerDragged.emit(self._drag_speaker, round(deg, 1), round(gain, 2))
 
     def mouseReleaseEvent(self, _e: QMouseEvent) -> None:
@@ -103,24 +113,29 @@ class _SpatialRadarCanvas(QWidget):
         on = bool(self._config.get("virtualSurroundState", False)) if self._config else False
         col = self._accent if on else TEXT_MUTED
 
-        # Background card
+        # Gradient card background
         p.setPen(QPen(QColor(BORDER_SUBTLE), 1.0))
-        p.setBrush(QColor("#111319"))
+        bgrad = QLinearGradient(QPointF(0, 0), QPointF(0, h))
+        bgrad.setColorAt(0.0, QColor("#10131D"))
+        bgrad.setColorAt(1.0, QColor("#151A28"))
+        p.setBrush(bgrad)
         p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 8.0, 8.0)
 
-        # Subtle radial soundstage glow
+        # Dual-stop radial soundstage glow
+        c1, c2 = role_gradient_pair("", self._accent)
         if on:
-            rad_grad = QRadialGradient(QPointF(cx, cy), 112.0)
-            rad_grad.setColorAt(0.0, color_alpha(col, 48))
-            rad_grad.setColorAt(1.0, color_alpha(col, 0))
+            rad_grad = QRadialGradient(QPointF(cx, cy), 104.0)
+            rad_grad.setColorAt(0.0, color_alpha(c1, 56))
+            rad_grad.setColorAt(0.55, color_alpha(c2, 24))
+            rad_grad.setColorAt(1.0, color_alpha(c2, 0))
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(rad_grad)
-            p.drawEllipse(QPointF(cx, cy), 112.0, 112.0)
+            p.drawEllipse(QPointF(cx, cy), 104.0, 104.0)
 
         # Concentric radar rings & crosshairs
-        dash_pen = QPen(QColor("#252B38"), 1.0, Qt.PenStyle.DashLine)
+        dash_pen = QPen(QColor("#252C3D"), 1.0, Qt.PenStyle.DashLine)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        for radius in (34.0, 64.0, 94.0):
+        for radius in (32.0, 60.0, 88.0):
             p.setPen(dash_pen)
             p.drawEllipse(QPointF(cx, cy), radius, radius)
 
@@ -159,10 +174,10 @@ class _SpatialRadarCanvas(QWidget):
             p.setPen(QPen(color_alpha(col, 90), 1.0))
             p.drawLine(QPointF(cx, cy), QPointF(px, py))
 
-            pill = QRectF(px - 15.0, py - 10.5, 30.0, 21.0)
-            p.setPen(QPen(QColor(col), 1.8))
+            pill = QRectF(px - 14.0, py - 9.0, 28.0, 18.0)
+            p.setPen(QPen(QColor(col), 1.6))
             p.setBrush(QColor("#1A1E27"))
-            p.drawRoundedRect(pill, 6.0, 6.0)
+            p.drawRoundedRect(pill, 5.5, 5.5)
             p.setPen(QColor(TEXT_PRIMARY if on else TEXT_SECONDARY))
             p.drawText(pill, Qt.AlignmentFlag.AlignCenter, slabel)
         p.end()
@@ -193,6 +208,7 @@ class SpatialAudioWidget(QFrame):
         sub = QLabel("Drag speakers or balance Performance vs Immersion", self)
         sub.setFont(ui_font(9))
         sub.setStyleSheet(f"color: {TEXT_MUTED};")
+        sub.setWordWrap(True)
         tcol.addWidget(lbl)
         tcol.addWidget(sub)
         head.addLayout(tcol, stretch=1)
@@ -223,6 +239,7 @@ class SpatialAudioWidget(QFrame):
 
         # Performance <-> Immersion / Room Distance slider (maps directly to reverbGainDB)
         perf_row = QHBoxLayout()
+        perf_row.setSpacing(6)
         lbl_p = QLabel("PERFORMANCE (Tight)", self)
         lbl_p.setFont(ui_font(8, bold=True))
         lbl_p.setStyleSheet(f"color: {TEXT_SECONDARY};")

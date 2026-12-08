@@ -29,6 +29,8 @@ from .theme import (
     TEXT_MUTED,
     TEXT_PRIMARY,
     TEXT_SECONDARY,
+    qss_gradient,
+    role_gradient_pair,
     ui_font,
 )
 
@@ -139,6 +141,8 @@ class PresetBrowserDialog(QDialog):
         # Preset list
         self.list_widget = QListWidget(self)
         self.list_widget.setFont(ui_font(10))
+        self.list_widget.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list_widget.itemDoubleClicked.connect(lambda _item: self._apply_current())
         self.list_widget.currentRowChanged.connect(lambda _r: self._update_action_buttons())
         lay.addWidget(self.list_widget, stretch=1)
@@ -173,11 +177,13 @@ class PresetBrowserDialog(QDialog):
 
     def _set_filter_mode(self, mode: str) -> None:
         self._filter_mode = mode
+        c1, c2 = role_gradient_pair(self._role_key, self._accent)
+        grad_bg = qss_gradient(c1, c2)
         for m, btn in self._filter_btns.items():
             active = m == mode
             if active:
                 btn.setStyleSheet(
-                    f"QPushButton {{ background-color: {self._accent}; color: #0B0E14; border: none; "
+                    f"QPushButton {{ background-color: {grad_bg}; color: #0B0E14; border: none; "
                     f"border-radius: 6px; padding: 5px 12px; font-size: 11px; font-weight: 700; }}"
                 )
             else:

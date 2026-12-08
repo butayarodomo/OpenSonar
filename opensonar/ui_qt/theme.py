@@ -9,21 +9,21 @@ from pathlib import Path
 from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 
-# SteelSeries GG / Sonar authentic layered charcoal palette
-BG_RAIL = "#0F1116"
-BG_BASE = "#15171D"
-BG_HEADER = "#1A1D24"
-BG_CARD = "#1F232C"
-BG_INSET = "#161920"
-BG_ELEVATED = "#262B36"
-BG_HOVER = "#2F3644"
+# SteelSeries GG / Sonar layered obsidian-indigo palette
+BG_RAIL = "#0B0D14"
+BG_BASE = "#11131C"
+BG_HEADER = "#161925"
+BG_CARD = "#1B1F2E"
+BG_INSET = "#131622"
+BG_ELEVATED = "#24293B"
+BG_HOVER = "#2D344A"
 
-BORDER_SUBTLE = "#272C37"
-BORDER_STRONG = "#353C4B"
+BORDER_SUBTLE = "#262C40"
+BORDER_STRONG = "#363E57"
 
-TEXT_PRIMARY = "#F1F3F6"
-TEXT_SECONDARY = "#A6ABB7"
-TEXT_MUTED = "#6B7280"
+TEXT_PRIMARY = "#F3F5FA"
+TEXT_SECONDARY = "#A4AEC4"
+TEXT_MUTED = "#6E7891"
 
 # SteelSeries & Sonar functional accents
 SS_ORANGE = "#FF5200"
@@ -44,6 +44,38 @@ ROLE_COLORS: dict[str, str] = {
     "aux": "#F59E0B",
     "chatCapture": "#FF4757",
 }
+
+ROLE_GRADIENTS: dict[str, tuple[str, str]] = {
+    "master": ("#FF1E7A", "#FF9A00"),
+    "game": ("#00C6FF", "#3B82F6"),
+    "chatRender": ("#9333EA", "#EC4899"),
+    "media": ("#10B981", "#06B6D4"),
+    "aux": ("#F59E0B", "#FF5E2B"),
+    "chatCapture": ("#FF2E63", "#FF6B35"),
+    "settings": ("#00B4FF", "#6366F1"),
+    "unassigned": ("#64748B", "#475569"),
+}
+
+
+def qss_gradient(c1: str, c2: str, horizontal: bool = True, mid: str | None = None) -> str:
+    """Build a Qt QSS qlineargradient expression from two or three color stops."""
+    coords = "x1:0, y1:0, x2:1, y2:0" if horizontal else "x1:0, y1:0, x2:0, y2:1"
+    if mid:
+        return f"qlineargradient({coords}, stop:0 {c1}, stop:0.5 {mid}, stop:1 {c2})"
+    return f"qlineargradient({coords}, stop:0 {c1}, stop:1 {c2})"
+
+
+def role_gradient_pair(role_key: str, fallback: str | None = None) -> tuple[str, str]:
+    """Return the (start, end) hex pair for a role or derive one from a fallback accent."""
+    if role_key in ROLE_GRADIENTS:
+        return ROLE_GRADIENTS[role_key]
+    if fallback:
+        for rk, col in ROLE_COLORS.items():
+            if col.lower() == fallback.lower() and rk in ROLE_GRADIENTS:
+                return ROLE_GRADIENTS[rk]
+        c_end = QColor(fallback).lighter(118).name()
+        return fallback, c_end
+    return ROLE_GRADIENTS["master"]
 
 ROLE_LABELS: dict[str, str] = {
     "master": "Master",
@@ -90,9 +122,14 @@ def draw_vector_icon(painter: QPainter, name: str, rect: QRectF, color: QColor) 
         painter.setBrush(QColor("#0C0F14"))
         painter.drawRoundedRect(QRectF(x0, y0, w_box, h_box), s * (28.0 / 128.0), s * (28.0 / 128.0))
         inset = s * (8.0 / 128.0)
-        painter.setBrush(QColor("#FF6B1A"))
+        logo_rect = QRectF(x0 + inset, y0 + inset, max(2.0, w_box - 2 * inset), max(2.0, h_box - 2 * inset))
+        logo_grad = QLinearGradient(logo_rect.topLeft(), logo_rect.bottomRight())
+        logo_grad.setColorAt(0.0, QColor("#FF1E7A"))
+        logo_grad.setColorAt(0.52, QColor("#FF6B1A"))
+        logo_grad.setColorAt(1.0, QColor("#FFA800"))
+        painter.setBrush(logo_grad)
         painter.drawRoundedRect(
-            QRectF(x0 + inset, y0 + inset, max(2.0, w_box - 2 * inset), max(2.0, h_box - 2 * inset)),
+            logo_rect,
             s * (24.0 / 128.0),
             s * (24.0 / 128.0),
         )
@@ -272,11 +309,11 @@ def make_icon(name: str, color: str = TEXT_PRIMARY, size: int = 20) -> QIcon:
 
 
 def build_qss() -> str:
-    """Build cohesive SteelSeries GG Sonar dark-mode QSS across all standard widgets."""
+    """Build cohesive SteelSeries GG Sonar dark-mode gradient QSS across all standard widgets."""
     chevron_path = Path(__file__).with_name("chevron_down.png").as_posix()
     return f"""
     QMainWindow, QDialog {{
-        background-color: {BG_BASE};
+        background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #10121B, stop:0.5 #141824, stop:1 #0F121A);
         color: {TEXT_PRIMARY};
         font-family: "{FONT_UI}", "Noto Sans", sans-serif;
         font-size: 13px;
@@ -286,11 +323,11 @@ def build_qss() -> str:
         font-family: "{FONT_UI}", "Noto Sans", sans-serif;
     }}
     QScrollArea {{
-        background-color: {BG_BASE};
+        background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #10121B, stop:0.5 #141824, stop:1 #0F121A);
         border: none;
     }}
     QScrollArea > QWidget > QWidget {{
-        background-color: {BG_BASE};
+        background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #10121B, stop:0.5 #141824, stop:1 #0F121A);
     }}
     QScrollBar:vertical {{
         background: {BG_BASE};
@@ -298,12 +335,12 @@ def build_qss() -> str:
         margin: 2px 0;
     }}
     QScrollBar::handle:vertical {{
-        background: {BORDER_STRONG};
+        background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #3A435E, stop:1 #4E5A7D);
         border-radius: 4px;
         min-height: 28px;
     }}
     QScrollBar::handle:vertical:hover {{
-        background: #4A5367;
+        background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #4A5577, stop:1 #61709B);
     }}
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
     QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
@@ -316,7 +353,7 @@ def build_qss() -> str:
         margin: 0 2px;
     }}
     QScrollBar::handle:horizontal {{
-        background: {BORDER_STRONG};
+        background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3A435E, stop:1 #4E5A7D);
         border-radius: 4px;
         min-width: 28px;
     }}
@@ -327,34 +364,34 @@ def build_qss() -> str:
     }}
 
     QFrame#Rail {{
-        background-color: {BG_RAIL};
-        border-right: 1px solid {BORDER_SUBTLE};
+        background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #0A0C13, stop:1 #111522);
+        border-right: 1px solid #242A3D;
     }}
     QFrame#TopHeader {{
-        background-color: {BG_HEADER};
-        border-bottom: 1px solid {BORDER_SUBTLE};
+        background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #141825, stop:0.5 #1A1E2E, stop:1 #151926);
+        border-bottom: 1px solid #272E44;
     }}
     QFrame#SubHeader {{
         background-color: {BG_HEADER};
         border-bottom: 1px solid {BORDER_SUBTLE};
     }}
     QFrame#Card {{
-        background-color: {BG_CARD};
-        border: 1px solid {BORDER_SUBTLE};
-        border-radius: 10px;
+        background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #1F2436, stop:1 #171B28);
+        border: 1px solid #2A3147;
+        border-radius: 11px;
     }}
     QFrame#InsetCard {{
-        background-color: {BG_INSET};
-        border: 1px solid {BORDER_SUBTLE};
+        background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #121520, stop:1 #161A27);
+        border: 1px solid #23293D;
         border-radius: 8px;
     }}
     QFrame#FooterBar {{
-        background-color: {BG_RAIL};
-        border-top: 1px solid {BORDER_SUBTLE};
+        background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0D1018, stop:1 #131724);
+        border-top: 1px solid #242A3D;
     }}
 
     QPushButton {{
-        background-color: {BG_ELEVATED};
+        background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #272D41, stop:1 #1F2435);
         color: {TEXT_PRIMARY};
         border: 1px solid {BORDER_STRONG};
         border-radius: 6px;
@@ -363,11 +400,11 @@ def build_qss() -> str:
         font-weight: 600;
     }}
     QPushButton:hover {{
-        background-color: {BG_HOVER};
-        border-color: #4A5368;
+        background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #323A54, stop:1 #272E44);
+        border-color: #4D597A;
     }}
     QPushButton:pressed {{
-        background-color: {BG_INSET};
+        background-color: #171B28;
     }}
     QPushButton:disabled {{
         background-color: {BG_INSET};
@@ -376,37 +413,37 @@ def build_qss() -> str:
     }}
 
     QPushButton#AccentBtn {{
-        background-color: {SS_ORANGE};
+        background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #FF1E7A, stop:0.52 #FF5E2B, stop:1 #FF9A00);
         color: #FFFFFF;
-        border: 1px solid {SS_ORANGE};
+        border: 1px solid #FF6D38;
         font-weight: 700;
     }}
     QPushButton#AccentBtn:hover {{
-        background-color: {SS_ORANGE_HOVER};
-        border-color: {SS_ORANGE_HOVER};
+        background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #FF388B, stop:0.52 #FF7245, stop:1 #FFAB1F);
+        border-color: #FF8E5C;
     }}
     QPushButton#AccentBtn:pressed {{
-        background-color: {SS_ORANGE_DIM};
+        background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #D41463, stop:0.52 #D9481C, stop:1 #D97E00);
     }}
 
     QPushButton#BlueBtn {{
-        background-color: {SONAR_BLUE};
-        color: #08121B;
-        border: 1px solid {SONAR_BLUE};
+        background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #00B4FF, stop:1 #4F46E5);
+        color: #FFFFFF;
+        border: 1px solid #38BDF8;
         font-weight: 700;
     }}
     QPushButton#BlueBtn:hover {{
-        background-color: {SONAR_BLUE_HOVER};
-        border-color: {SONAR_BLUE_HOVER};
+        background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #29C3FF, stop:1 #6366F1);
+        border-color: #7DD3FC;
     }}
 
     QPushButton#DangerBtn {{
-        background-color: #7F1D1D;
-        color: #FEE2E2;
-        border: 1px solid #991B1B;
+        background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #991B1B, stop:1 #E11D48);
+        color: #FFF1F2;
+        border: 1px solid #F43F5E;
     }}
     QPushButton#DangerBtn:hover {{
-        background-color: #991B1B;
+        background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #B91C1C, stop:1 #F43F5E);
     }}
 
     QPushButton#GhostBtn {{
@@ -421,7 +458,7 @@ def build_qss() -> str:
     }}
 
     QComboBox {{
-        background-color: {BG_INSET};
+        background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #141825, stop:1 #181D2C);
         color: {TEXT_PRIMARY};
         border: 1px solid {BORDER_STRONG};
         border-radius: 6px;
@@ -430,7 +467,7 @@ def build_qss() -> str:
         min-height: 20px;
     }}
     QComboBox:hover {{
-        border-color: #4E586E;
+        border-color: #4F5B7A;
     }}
     QComboBox::drop-down {{
         subcontrol-origin: padding;
@@ -445,11 +482,11 @@ def build_qss() -> str:
         height: 11px;
     }}
     QComboBox QAbstractItemView {{
-        background-color: {BG_CARD};
+        background-color: #1C2131;
         color: {TEXT_PRIMARY};
         border: 1px solid {BORDER_STRONG};
-        selection-background-color: {SONAR_BLUE};
-        selection-color: #09131C;
+        selection-background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #00B4FF, stop:1 #6366F1);
+        selection-color: #FFFFFF;
         outline: 0;
         padding: 4px;
     }}
@@ -484,8 +521,8 @@ def build_qss() -> str:
         background-color: {BG_ELEVATED};
     }}
     QListWidget::item:selected {{
-        background-color: rgba(0, 168, 232, 0.22);
-        border: 1px solid {SONAR_BLUE};
+        background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 rgba(0, 180, 255, 0.24), stop:1 rgba(139, 92, 246, 0.22));
+        border: 1px solid #38BDF8;
         color: {TEXT_PRIMARY};
     }}
 

@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -34,9 +35,11 @@ from .theme import (
     TEXT_SECONDARY,
     WARN,
     make_icon,
+    qss_gradient,
+    role_gradient_pair,
     ui_font,
 )
-from .widgets import SonarToggleSwitch
+from .widgets import ElidedComboBox, ElidedLabel, SonarToggleSwitch
 
 
 class BackupSwitchView(QWidget):
@@ -84,6 +87,7 @@ class BackupSwitchView(QWidget):
         sub = QLabel("Prioritize fallback headsets/mics and exclude HDMI/monitor outputs you never want Sonar to switch to", top_card)
         sub.setFont(ui_font(9))
         sub.setStyleSheet(f"color: {TEXT_SECONDARY};")
+        sub.setWordWrap(True)
         tcol.addWidget(ttl)
         tcol.addWidget(sub)
         hrow.addWidget(ico)
@@ -95,7 +99,7 @@ class BackupSwitchView(QWidget):
         tlay.addLayout(hrow)
 
         opts_row = QHBoxLayout()
-        opts_row.setSpacing(18)
+        opts_row.setSpacing(12)
         self.sw_fb_boot = SonarToggleSwitch("Remember priority across restarts", checked=True, accent=SONAR_BLUE, parent=top_card)
         self.sw_fb_boot.toggled.connect(lambda v: self.kvBoolChanged.emit("IS_FALLBACK_ON_REBOOT_ENABLED", v))
         self.sw_link_all = SonarToggleSwitch("Link render channel volume ratios", checked=False, accent=SS_ORANGE, parent=top_card)
@@ -107,9 +111,9 @@ class BackupSwitchView(QWidget):
         lbl_stream = QLabel("Stream Output:", top_card)
         lbl_stream.setFont(ui_font(9))
         lbl_stream.setStyleSheet(f"color: {TEXT_SECONDARY};")
-        self.cmb_stream = QComboBox(top_card)
-        self.cmb_stream.setMinimumWidth(180)
-        self.cmb_stream.setMaximumWidth(260)
+        self.cmb_stream = ElidedComboBox(top_card)
+        self.cmb_stream.setMinimumWidth(140)
+        self.cmb_stream.setMaximumWidth(230)
         self.cmb_stream.currentIndexChanged.connect(self._on_stream_combo)
         opts_row.addWidget(lbl_stream)
         opts_row.addWidget(self.cmb_stream)
@@ -166,6 +170,10 @@ class BackupSwitchView(QWidget):
         btn_pavu.clicked.connect(self.openSoundSettingsRequested.emit)
 
         for b in (self.btn_bridge, btn_def, btn_exp, btn_pavu):
+            if b is not self.btn_bridge:
+                b.setStyleSheet("padding: 5px 9px; font-size: 11px;")
+            else:
+                b.setStyleSheet("padding: 5px 10px; font-size: 11px;")
             pw_head.addWidget(b)
         play.addLayout(pw_head)
 
@@ -180,15 +188,19 @@ class BackupSwitchView(QWidget):
         self._vchips: dict[str, tuple[QLabel, QLabel, QComboBox]] = {}
         for idx, role in enumerate(ALL_ROLES):
             rk = role.value
+            chips_grid.setColumnStretch(idx, 1)
             chip = QFrame(pw_card)
             chip.setObjectName("InsetCard")
+            chip.setMinimumWidth(0)
+            chip.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             clay = QVBoxLayout(chip)
             clay.setContentsMargins(10, 8, 10, 8)
             clay.setSpacing(4)
 
+            c1, c2 = role_gradient_pair(rk)
             bar = QFrame(chip)
             bar.setFixedHeight(2)
-            bar.setStyleSheet(f"background-color: {ROLE_COLORS[rk]}; border: none;")
+            bar.setStyleSheet(f"background-color: {qss_gradient(c1, c2)}; border: none;")
             clay.addWidget(bar)
 
             rtop = QHBoxLayout()
@@ -202,14 +214,13 @@ class BackupSwitchView(QWidget):
             rtop.addWidget(st_lbl)
             clay.addLayout(rtop)
 
-            dev_lbl = QLabel(f"OpenSonar_{ROLE_LABELS[rk]}", chip)
+            dev_lbl = ElidedLabel(f"OpenSonar_{ROLE_LABELS[rk]}", chip)
             dev_lbl.setFont(ui_font(8, mono=True))
             dev_lbl.setStyleSheet(f"color: {TEXT_MUTED};")
             clay.addWidget(dev_lbl)
 
-            cmb_tgt = QComboBox(chip)
-            cmb_tgt.setMinimumWidth(60)
-            cmb_tgt.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            cmb_tgt = ElidedComboBox(chip)
+            cmb_tgt.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             cmb_tgt.setToolTip(f"Individual physical target for OpenSonar_{ROLE_LABELS[rk]}")
             cmb_tgt.setStyleSheet(
                 f"QComboBox {{ background-color: {BG_ELEVATED}; color: {TEXT_SECONDARY}; border: 1px solid {BORDER_SUBTLE}; "
@@ -244,6 +255,8 @@ class BackupSwitchView(QWidget):
 
         lst_prio = QListWidget(card)
         lst_prio.setFixedHeight(112)
+        lst_prio.setTextElideMode(Qt.TextElideMode.ElideRight)
+        lst_prio.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         lay.addWidget(lst_prio)
 
         btns = QHBoxLayout()
@@ -265,6 +278,8 @@ class BackupSwitchView(QWidget):
 
         lst_excl = QListWidget(card)
         lst_excl.setFixedHeight(74)
+        lst_excl.setTextElideMode(Qt.TextElideMode.ElideRight)
+        lst_excl.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         lay.addWidget(lst_excl)
 
         b_rest = QPushButton("Restore Selected to Priority List", card)
