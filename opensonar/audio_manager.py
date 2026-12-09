@@ -11,7 +11,7 @@ from typing import Any, Callable
 import numpy as np
 
 from .audio_samples import SAMPLE_IDS, generate_sample_loop
-from .backend_linux import LinuxAudioBackend
+from .backend_linux import LinuxAudioBackend, VIRTUAL_MIC_SOURCE, VIRTUAL_SINK_NAMES
 from .dsp import (
     CaptureDSPProcessor,
     RenderDSPProcessor,
@@ -72,21 +72,36 @@ class AudioManager:
         self._meters["master"] = 0.0
         self._meters["micProcessed"] = 0.0
         self._meter_listeners: list[Callable[[dict[str, Any]], None]] = []
+        self._device_listeners: list[Callable[[dict[str, Any]], None]] = []
 
         self._dsp_bridge = PulseDSPBridge(
             self.render_dsps,
             self.capture_dsp,
             on_meter=self._on_dsp_meter,
+            on_topology_event=self._on_dsp_topology_event,
         )
         self._pulse_audition = PulseStreamHelper()
         self._mic_mon_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=8)
 
         self._stop_event = threading.Event()
+        self._device_sync_event = threading.Event()
+        self._sync_lock = threading.RLock()
         self._vol_event = threading.Event()
         self._vol_lock = threading.Lock()
         self._vol_pending_kv: dict[str, str] = {}
         self._vol_pending_sessions: dict[str, float] = {}
         self._vol_apply_needed = False
+
+        self._bridge_requested = False
+        self._device_baseline_ready = False
+        self._known_render_ids: set[str] = set()
+        self._known_cap_ids: set[str] = set()
+        self._last_os_default: dict[str, str | None] = {"render": None, "capture": None}
+        self._last_effective_default: dict[str, str | None] = {"render": None, "capture": None}
+        self._last_render_node_ids: dict[str, tuple[int, ...]] = {}
+        self._last_cap_node_ids: dict[str, tuple[int, ...]] = {}
+        self._last_ui_sig: Any = None
+
         self._fallback_thread = threading.Thread(target=self._fallback_loop, daemon=True)
         self._vol_thread = threading.Thread(target=self._volume_worker_loop, daemon=True)
 
@@ -96,11 +111,37 @@ class AudioManager:
 
     def shutdown(self) -> None:
         self._stop_event.set()
+        self._device_sync_event.set()
         self._vol_event.set()
-        self.stop_virtual_bridge(restore_passthrough=True)
+        if self._fallback_thread.is_alive():
+            self._fallback_thread.join(timeout=2.0)
+        with self._sync_lock:
+            self.stop_virtual_bridge(restore_passthrough=True)
         self.stop_sample()
         self.stop_mic_test()
         self._pulse_audition.shutdown()
+
+    def _on_dsp_topology_event(self, _reason: str = "") -> None:
+        self._device_sync_event.set()
+
+    def add_device_listener(self, fn: Callable[[dict[str, Any]], None]) -> None:
+        with self._lock:
+            if fn not in self._device_listeners:
+                self._device_listeners.append(fn)
+
+    def remove_device_listener(self, fn: Callable[[dict[str, Any]], None]) -> None:
+        with self._lock:
+            if fn in self._device_listeners:
+                self._device_listeners.remove(fn)
+
+    def _emit_device_change(self, payload: dict[str, Any]) -> None:
+        with self._lock:
+            listeners = list(self._device_listeners)
+        for fn in listeners:
+            try:
+                fn(payload)
+            except Exception:
+                pass
 
     def _on_dsp_meter(self, key: str, value: float) -> None:
         now = time.monotonic()
@@ -275,13 +316,44 @@ class AudioManager:
             if val and self._is_virtual_or_internal_id(val):
                 self.store.set_kv(kv_key, "")
 
-    def _default_physical_device(self, flow: str) -> str | None:
+    @staticmethod
+    def _render_device_rank(dev: Any) -> tuple[int, str]:
+        low = str(getattr(dev, "id", "")).lower()
+        name_low = str(getattr(dev, "name", "")).lower()
+        if "bluez_output" in low:
+            tier = 0
+        elif "usb" in low and "iec958" not in low and "hdmi" not in low:
+            tier = 1
+        elif "analog" in low and "iec958" not in low and "hdmi" not in low:
+            tier = 2
+        elif "iec958" not in low and "hdmi" not in low:
+            tier = 3
+        else:
+            tier = 4
+        return (tier, name_low)
+
+    @staticmethod
+    def _capture_device_rank(dev: Any) -> tuple[int, str]:
+        low = str(getattr(dev, "id", "")).lower()
+        name_low = str(getattr(dev, "name", "")).lower()
+        if "bluez_input" in low:
+            tier = 0
+        elif "usb" in low:
+            tier = 1
+        elif "analog" in low:
+            tier = 2
+        else:
+            tier = 3
+        return (tier, name_low)
+
+    def _default_physical_device(self, flow: str, devs: list[Any] | None = None) -> str | None:
         excluded = set(self.store.get_json("EXCLUDED_DEVICES", []))
-        devs = [
-            d for d in self.backend.list_devices(include_virtual=False)
+        src_devs = devs if devs is not None else self.backend.list_devices(include_virtual=False)
+        filtered = [
+            d for d in src_devs
             if d.data_flow == flow and not self._is_virtual_or_internal_id(d.id) and d.id not in excluded
         ]
-        avail_ids = {d.id for d in devs}
+        avail_ids = {d.id for d in filtered}
         key = "SELECTED_CAPTURE_DEVICE" if flow == "capture" else "SELECTED_OUTPUT_DEVICE"
         saved = self.store.get_kv(key, "")
         if saved and not self._is_virtual_or_internal_id(saved) and (not avail_ids or saved in avail_ids):
@@ -292,19 +364,13 @@ class AudioManager:
             if fid in avail_ids:
                 return fid
 
-        for d in devs:
+        for d in filtered:
             if d.is_default:
                 return d.id
-        if flow == "render":
-            for d in devs:
-                low = d.id.lower()
-                if "bluez_output" in low or ("analog" in low and "iec958" not in low and "hdmi" not in low):
-                    return d.id
-            for d in devs:
-                low = d.id.lower()
-                if "iec958" not in low and "hdmi" not in low:
-                    return d.id
-        return devs[0].id if devs else None
+        if not filtered:
+            return None
+        rank_fn = self._capture_device_rank if flow == "capture" else self._render_device_rank
+        return min(filtered, key=rank_fn).id
 
     def get_channel_physical_devices(self) -> dict[str, str]:
         raw = self.store.get_json("CHANNEL_PHYSICAL_DEVICES", {})
@@ -312,13 +378,19 @@ class AudioManager:
             return {}
         return {k: v for k, v in raw.items() if v and not self._is_virtual_or_internal_id(v)}
 
-    def get_effective_channel_target(self, role: str, available_ids: set[str] | None = None) -> str | None:
+    def get_effective_channel_target(
+        self,
+        role: str,
+        available_ids: set[str] | None = None,
+        devs: list[Any] | None = None,
+    ) -> str | None:
         custom = self.get_channel_physical_devices().get(role, "")
         if custom and not self._is_virtual_or_internal_id(custom):
             if available_ids is None:
                 flow = "capture" if role == VirtualAudioDevice.CHAT_CAPTURE.value else "render"
+                src_devs = devs if devs is not None else self.backend.list_devices(include_virtual=False)
                 live_ids = {
-                    d.id for d in self.backend.list_devices(include_virtual=False)
+                    d.id for d in src_devs
                     if d.data_flow == flow and not self._is_virtual_or_internal_id(d.id)
                 }
                 if not live_ids or custom in live_ids:
@@ -326,7 +398,7 @@ class AudioManager:
             elif custom in available_ids:
                 return custom
         flow = "capture" if role == VirtualAudioDevice.CHAT_CAPTURE.value else "render"
-        return self._default_physical_device(flow)
+        return self._default_physical_device(flow, devs=devs)
 
     def set_channel_target_device(self, role: str, device_id: str) -> dict[str, Any]:
         """Set or clear physical output/input device for an individual virtual channel."""
@@ -370,61 +442,154 @@ class AudioManager:
 
     def start_virtual_bridge(self) -> dict[str, Any]:
         """Create Linux PipeWire / PulseAudio virtual sinks & mic, start live DSP bridge, and sync volumes."""
-        self.stop_virtual_bridge(restore_passthrough=False)
-        self._bridge_error = ""
-        self._scrub_invalid_saved_devices()
-        target_out = self._default_physical_device("render")
-        target_in = self._default_physical_device("capture")
-        channel_targets = self.get_channel_physical_devices()
+        with self._sync_lock:
+            self.stop_virtual_bridge(restore_passthrough=False)
+            self._bridge_requested = True
+            self._bridge_error = ""
+            self._scrub_invalid_saved_devices()
+            target_out = self._default_physical_device("render")
+            target_in = self._default_physical_device("capture")
+            channel_targets = self.get_channel_physical_devices()
+            dsp_supported = self._dsp_bridge.is_supported()
 
-        res = self.backend.setup_virtual_routing(
-            target_out, target_source=target_in, channel_targets=channel_targets
-        )
-        self._bridge_active = bool(res.get("supported"))
-        if not self._bridge_active:
-            self._bridge_error = str(res.get("reason") or "PipeWire/PulseAudio virtual sinks unavailable")
-        elif self._dsp_bridge.is_supported():
-            resolved = {
-                r.value: (self.get_effective_channel_target(r.value) or "")
-                for r in ALL_ROLES
-            }
-            live_sinks, live_sources = self.backend.list_live_sink_and_source_names()
-            self._pre_fader_roles = self.backend.set_virtual_sink_monitor_volumes(False)
-            dsp_res = self._dsp_bridge.start_channels(
-                resolved,
-                live_sink_names=live_sinks,
-                live_source_names=live_sources,
-                pre_fader_roles=self._pre_fader_roles,
+            res = self.backend.setup_virtual_routing(
+                target_out,
+                target_source=target_in,
+                channel_targets=channel_targets,
+                link_physical=not dsp_supported,
             )
-            active_roles = {rk for rk, ok in dsp_res.items() if ok}
-            self._dsp_managed_roles = active_roles
-            if active_roles:
-                self.backend.clear_direct_bypass_links(active_roles)
-                logger.info("Live DSP engine active for channels: %s", sorted(active_roles))
-        self.apply_os_volumes()
-        self._emit_meters()
-        return self.get_virtual_status()
+            self._bridge_active = bool(res.get("supported"))
+            if not self._bridge_active:
+                self._bridge_error = str(res.get("reason") or "PipeWire/PulseAudio virtual sinks unavailable")
+            elif dsp_supported:
+                resolved = {
+                    r.value: (self.get_effective_channel_target(r.value) or "")
+                    for r in ALL_ROLES
+                }
+                live_sinks, live_sources = self.backend.list_live_sink_and_source_names()
+                self._pre_fader_roles = self.backend.set_virtual_sink_monitor_volumes(False)
+                dsp_res = self._dsp_bridge.start_channels(
+                    resolved,
+                    live_sink_names=live_sinks,
+                    live_source_names=live_sources,
+                    pre_fader_roles=self._pre_fader_roles,
+                )
+                active_roles = {rk for rk, ok in dsp_res.items() if ok}
+                self._dsp_managed_roles = active_roles
+                for rk, tgt in resolved.items():
+                    if tgt and rk not in active_roles:
+                        self.backend.route_virtual_channel_to_device(rk, tgt)
+                if active_roles:
+                    self.backend.clear_direct_bypass_links(active_roles)
+                    logger.info("Live DSP engine active for channels: %s", sorted(active_roles))
+            self.apply_os_volumes()
+            self._refresh_device_baseline()
+            self._emit_meters()
+            return self.get_virtual_status()
 
     def stop_virtual_bridge(self, restore_passthrough: bool = False) -> dict[str, Any]:
-        was_active = self._bridge_active
-        managed = set(self._dsp_managed_roles)
-        self._bridge_active = False
-        self._dsp_managed_roles.clear()
-        self._dsp_bridge.stop()
-        if restore_passthrough and was_active and managed:
+        with self._sync_lock:
+            if restore_passthrough:
+                self._bridge_requested = False
+            was_active = self._bridge_active
+            managed = set(self._dsp_managed_roles)
+            self._bridge_active = False
+            self._dsp_managed_roles.clear()
+            self._dsp_bridge.stop()
+            if restore_passthrough and was_active and managed:
+                try:
+                    self.backend.set_virtual_sink_monitor_volumes(True)
+                    for role in managed:
+                        eff = self.get_effective_channel_target(role)
+                        if eff:
+                            self.backend.route_virtual_channel_to_device(role, eff)
+                except Exception as exc:
+                    logger.debug("Restore passthrough links error: %s", exc)
+            for r in ALL_ROLES:
+                self._meters[r.value] = 0.0
+            self._meters["master"] = 0.0
+            self._emit_meters()
+            return self.get_virtual_status()
+
+    def _build_ui_sig(
+        self,
+        all_devices: list[Any],
+        phys_renders: list[Any],
+        phys_caps: list[Any],
+        render_ids: set[str],
+        cap_ids: set[str],
+        pw_state: dict[str, Any],
+    ) -> tuple[Any, ...]:
+        dev_sig = tuple(
+            (d.id, d.name, d.data_flow, d.channels, d.sample_rate, d.is_default, d.is_virtual)
+            for d in all_devices
+        )
+        eff_sig = tuple(
+            (
+                r.value,
+                self.get_effective_channel_target(
+                    r.value,
+                    available_ids=(cap_ids if r == VirtualAudioDevice.CHAT_CAPTURE else render_ids),
+                    devs=(phys_caps if r == VirtualAudioDevice.CHAT_CAPTURE else phys_renders),
+                ),
+            )
+            for r in ALL_ROLES
+        )
+        dsp_sig = tuple(sorted(self._dsp_bridge.get_active_targets().items()))
+        virt_sig = (
+            self._bridge_active,
+            tuple(sorted(pw_state["virtualSinks"])) if pw_state.get("supported") else (),
+            bool(pw_state.get("virtualMic")) if pw_state.get("supported") else False,
+        )
+        return (dev_sig, eff_sig, dsp_sig, virt_sig)
+
+    def _refresh_device_baseline(self) -> None:
+        with self._sync_lock:
             try:
-                self.backend.set_virtual_sink_monitor_volumes(True)
-                for role in managed:
-                    eff = self.get_effective_channel_target(role)
-                    if eff:
-                        self.backend.route_virtual_channel_to_device(role, eff)
+                all_devices = self.backend.list_devices(include_virtual=True)
+                excluded = set(self.store.get_json("EXCLUDED_DEVICES", []))
+                phys_renders = [
+                    d for d in all_devices
+                    if d.data_flow == "render"
+                    and not d.is_virtual
+                    and not self._is_virtual_or_internal_id(d.id)
+                    and d.id not in excluded
+                ]
+                phys_caps = [
+                    d for d in all_devices
+                    if d.data_flow == "capture"
+                    and not d.is_virtual
+                    and not self._is_virtual_or_internal_id(d.id)
+                    and d.id not in excluded
+                ]
+                render_ids = {d.id for d in phys_renders}
+                cap_ids = {d.id for d in phys_caps}
+                self._known_render_ids = render_ids
+                self._known_cap_ids = cap_ids
+                self._last_os_default = {
+                    "render": next((d.id for d in phys_renders if d.is_default), None),
+                    "capture": next((d.id for d in phys_caps if d.is_default), None),
+                }
+                self._last_effective_default = {
+                    "render": self._default_physical_device("render", devs=phys_renders),
+                    "capture": self._default_physical_device("capture", devs=phys_caps),
+                }
+                pw_state: dict[str, Any] = {"supported": False}
+                if self._bridge_active or self._bridge_requested:
+                    pw_state = self.backend.inspect_dsp_pipewire_state()
+                    if pw_state.get("supported"):
+                        self._last_render_node_ids = {
+                            k: tuple(sorted(v)) for k, v in pw_state["sinkNodeIds"].items() if k in render_ids
+                        }
+                        self._last_cap_node_ids = {
+                            k: tuple(sorted(v)) for k, v in pw_state["sourceNodeIds"].items() if k in cap_ids
+                        }
+                self._last_ui_sig = self._build_ui_sig(
+                    all_devices, phys_renders, phys_caps, render_ids, cap_ids, pw_state
+                )
+                self._device_baseline_ready = True
             except Exception as exc:
-                logger.debug("Restore passthrough links error: %s", exc)
-        for r in ALL_ROLES:
-            self._meters[r.value] = 0.0
-        self._meters["master"] = 0.0
-        self._emit_meters()
-        return self.get_virtual_status()
+                logger.debug("Baseline refresh error: %s", exc)
 
     def _render_sample_block(self, frames: int) -> np.ndarray:
         with self._lock:
@@ -735,51 +900,227 @@ class AudioManager:
         self._emit_meters()
 
     def _fallback_loop(self) -> None:
-        while not self._stop_event.wait(3.0):
-            if not self.store.get_bool("IS_FALLBACK_ENABLED", True):
-                continue
+        while not self._stop_event.is_set():
+            poll_interval = 2.5 if self._bridge_active else 1.5
+            woke = self._device_sync_event.wait(timeout=poll_interval)
+            if self._stop_event.is_set():
+                break
+            if woke:
+                self._device_sync_event.clear()
+                debounce_end = time.monotonic() + 0.60
+                while not self._stop_event.is_set():
+                    rem = debounce_end - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    if self._device_sync_event.wait(timeout=min(0.18, rem)):
+                        self._device_sync_event.clear()
+                    else:
+                        break
+                if self._stop_event.is_set():
+                    break
             try:
-                self._scrub_invalid_saved_devices()
-                devices = self.backend.list_devices(include_virtual=False)
-                excluded = set(self.store.get_json("EXCLUDED_DEVICES", []))
+                with self._sync_lock:
+                    if not self._stop_event.is_set():
+                        self._sync_devices_and_routing()
+            except Exception as exc:
+                logger.debug("Fallback poll error: %s", exc)
 
-                render_ids = {
-                    d.id for d in devices
-                    if d.data_flow == "render" and d.id not in excluded and not self._is_virtual_or_internal_id(d.id)
-                }
-                cap_ids = {
-                    d.id for d in devices
-                    if d.data_flow == "capture" and d.id not in excluded and not self._is_virtual_or_internal_id(d.id)
-                }
+    def _sync_devices_and_routing(self) -> None:
+        self._scrub_invalid_saved_devices()
+        all_devices = self.backend.list_devices(include_virtual=True)
+        excluded = set(self.store.get_json("EXCLUDED_DEVICES", []))
 
-                if self._bridge_active:
-                    live_links = self.backend.get_virtual_channel_link_targets()
-                    dsp_targets = self._dsp_bridge.get_active_targets()
-                    dsp_supported = self._dsp_bridge.is_supported()
-                    for role in ALL_ROLES:
-                        rk = role.value
-                        avail = cap_ids if role == VirtualAudioDevice.CHAT_CAPTURE else render_ids
-                        if not avail:
-                            continue
-                        eff = self.get_effective_channel_target(rk, available_ids=avail)
-                        if not eff or eff not in avail:
-                            continue
-                        if rk in dsp_targets:
-                            if live_links.get(rk):
-                                self.backend.clear_direct_bypass_links({rk})
-                            if dsp_targets[rk] != eff:
-                                self._dsp_bridge.set_channel_target(
-                                    rk, eff, live_names=avail, pre_fader=(rk in self._pre_fader_roles)
-                                )
-                        elif dsp_supported and self._dsp_bridge.set_channel_target(
-                            rk, eff, live_names=avail, pre_fader=(rk in self._pre_fader_roles)
+        phys_renders = [
+            d for d in all_devices
+            if d.data_flow == "render"
+            and not d.is_virtual
+            and not self._is_virtual_or_internal_id(d.id)
+            and d.id not in excluded
+        ]
+        phys_caps = [
+            d for d in all_devices
+            if d.data_flow == "capture"
+            and not d.is_virtual
+            and not self._is_virtual_or_internal_id(d.id)
+            and d.id not in excluded
+        ]
+        render_ids = {d.id for d in phys_renders}
+        cap_ids = {d.id for d in phys_caps}
+
+        os_def_render = next((d.id for d in phys_renders if d.is_default), None)
+        os_def_cap = next((d.id for d in phys_caps if d.is_default), None)
+        manage_routing = self._bridge_active or self._bridge_requested
+
+        if not self._device_baseline_ready:
+            self._known_render_ids = set(render_ids)
+            self._known_cap_ids = set(cap_ids)
+            self._last_os_default = {"render": os_def_render, "capture": os_def_cap}
+            self._last_effective_default = {
+                "render": self._default_physical_device("render", devs=phys_renders),
+                "capture": self._default_physical_device("capture", devs=phys_caps),
+            }
+            self._device_baseline_ready = True
+        elif manage_routing:
+            for flow, cur_os_def, avail_ids, kv_key in (
+                ("render", os_def_render, render_ids, "SELECTED_OUTPUT_DEVICE"),
+                ("capture", os_def_cap, cap_ids, "SELECTED_CAPTURE_DEVICE"),
+            ):
+                prev_os_def = self._last_os_default.get(flow)
+                prev_eff = self._last_effective_default.get(flow)
+                if cur_os_def and cur_os_def != prev_os_def:
+                    if prev_eff is not None and prev_eff in avail_ids and cur_os_def != prev_eff:
+                        if self.store.get_kv(kv_key, "") != cur_os_def:
+                            logger.info("OS default %s device changed -> %s", flow, cur_os_def)
+                            self.store.set_kv(kv_key, cur_os_def)
+                self._last_os_default[flow] = cur_os_def
+
+        pw_state: dict[str, Any] = {"supported": False}
+        virt_recreated = False
+
+        if manage_routing:
+            dsp_supported = self._dsp_bridge.is_supported()
+            pw_state = self.backend.inspect_dsp_pipewire_state()
+            if pw_state.get("supported"):
+                missing_virt = (
+                    not set(VIRTUAL_SINK_NAMES.values()).issubset(pw_state["virtualSinks"])
+                    or not pw_state["virtualMic"]
+                )
+                if not self._bridge_active or missing_virt:
+                    eff_out = self._default_physical_device("render", devs=phys_renders)
+                    eff_in = self._default_physical_device("capture", devs=phys_caps)
+                    res = self.backend.setup_virtual_routing(
+                        eff_out,
+                        target_source=eff_in,
+                        channel_targets=self.get_channel_physical_devices(),
+                        link_physical=not dsp_supported,
+                    )
+                    self._bridge_active = bool(res.get("supported"))
+                    if self._bridge_active:
+                        self._bridge_error = ""
+                        self._pre_fader_roles = self.backend.set_virtual_sink_monitor_volumes(False)
+                        self.apply_os_volumes()
+                        virt_recreated = True
+                        pw_state = self.backend.inspect_dsp_pipewire_state()
+                elif dsp_supported and pw_state["preFaderRoles"] != set(VIRTUAL_SINK_NAMES.keys()):
+                    self._pre_fader_roles = self.backend.set_virtual_sink_monitor_volumes(False)
+            elif self._bridge_requested and not self._bridge_active:
+                st = self.start_virtual_bridge()
+                virt_recreated = bool(st.get("bridgeActive"))
+
+        if self._bridge_active:
+            fallback_enabled = self.store.get_bool("IS_FALLBACK_ENABLED", True)
+            dsp_supported = self._dsp_bridge.is_supported()
+            dsp_targets = self._dsp_bridge.get_active_targets()
+            live_links = (
+                pw_state["directBypassLinks"]
+                if pw_state.get("supported")
+                else self.backend.get_virtual_channel_link_targets()
+            )
+            if pw_state.get("supported"):
+                live_sinks = set(pw_state["sinkNodeIds"].keys())
+                live_sources = set(pw_state["sourceNodeIds"].keys())
+            else:
+                live_sinks = render_ids | set(VIRTUAL_SINK_NAMES.values())
+                live_sources = cap_ids | {VIRTUAL_MIC_SOURCE}
+
+            custom_map = self.get_channel_physical_devices()
+            for role in ALL_ROLES:
+                rk = role.value
+                is_cap = role == VirtualAudioDevice.CHAT_CAPTURE
+                avail = cap_ids if is_cap else render_ids
+                role_devs = phys_caps if is_cap else phys_renders
+                if not avail:
+                    if rk in dsp_targets or self._dsp_bridge.has_channel_pipe(rk):
+                        self._dsp_bridge.stop_channel(rk)
+                        self._dsp_managed_roles.discard(rk)
+                    continue
+
+                if fallback_enabled:
+                    eff = self.get_effective_channel_target(rk, available_ids=avail, devs=role_devs)
+                else:
+                    sel_key = "SELECTED_CAPTURE_DEVICE" if is_cap else "SELECTED_OUTPUT_DEVICE"
+                    explicit = custom_map.get(rk) or self.store.get_kv(sel_key, "")
+                    if explicit and explicit in avail:
+                        eff = explicit
+                    elif dsp_targets.get(rk) in avail:
+                        eff = dsp_targets.get(rk)
+                    else:
+                        eff = None
+
+                if not eff or eff not in avail:
+                    if rk in dsp_targets or self._dsp_bridge.has_channel_pipe(rk):
+                        self._dsp_bridge.stop_channel(rk)
+                        self._dsp_managed_roles.discard(rk)
+                    continue
+
+                cur_tgt = dsp_targets.get(rk)
+                needs_rebind = (cur_tgt != eff) or virt_recreated
+                if not needs_rebind and self._dsp_bridge.has_channel_pipe(rk) and rk not in dsp_targets:
+                    needs_rebind = True
+                if not needs_rebind and pw_state.get("supported"):
+                    prev_nodes = (self._last_cap_node_ids if is_cap else self._last_render_node_ids).get(eff)
+                    cur_nodes = tuple(sorted((pw_state["sourceNodeIds"] if is_cap else pw_state["sinkNodeIds"]).get(eff, ())))
+                    if prev_nodes and cur_nodes and cur_nodes != prev_nodes:
+                        needs_rebind = True
+                    elif self._dsp_bridge.channel_uptime(rk) >= 0.55:
+                        if is_cap:
+                            if eff not in pw_state["captureInLinked"] or not pw_state["captureOutLinked"]:
+                                needs_rebind = True
+                        else:
+                            if rk not in pw_state["playbackInLinked"] or eff not in pw_state["playbackLinked"].get(rk, set()):
+                                needs_rebind = True
+
+                if dsp_supported:
+                    if rk in dsp_targets and not needs_rebind:
+                        if live_links.get(rk):
+                            self.backend.clear_direct_bypass_links({rk})
+                    else:
+                        avail_live = live_sources if is_cap else live_sinks
+                        if self._dsp_bridge.set_channel_target(
+                            rk,
+                            eff,
+                            live_names=avail_live,
+                            pre_fader=(rk in self._pre_fader_roles),
+                            force_restart=needs_rebind,
                         ):
                             self._dsp_managed_roles.add(rk)
                             self.backend.clear_direct_bypass_links({rk})
+                            if cur_tgt != eff:
+                                logger.info("Routed channel %s -> %s", rk, eff)
                         elif live_links.get(rk) != {eff}:
                             self.backend.route_virtual_channel_to_device(rk, eff)
-            except Exception as exc:
-                logger.debug("Fallback poll error: %s", exc)
+                elif live_links.get(rk) != {eff}:
+                    self.backend.route_virtual_channel_to_device(rk, eff)
+
+        self._known_render_ids = set(render_ids)
+        self._known_cap_ids = set(cap_ids)
+        self._last_effective_default = {
+            "render": self._default_physical_device("render", devs=phys_renders),
+            "capture": self._default_physical_device("capture", devs=phys_caps),
+        }
+        if pw_state.get("supported"):
+            self._last_render_node_ids = {
+                k: tuple(sorted(v)) for k, v in pw_state["sinkNodeIds"].items() if k in render_ids
+            }
+            self._last_cap_node_ids = {
+                k: tuple(sorted(v)) for k, v in pw_state["sourceNodeIds"].items() if k in cap_ids
+            }
+
+        cur_ui_sig = self._build_ui_sig(
+            all_devices, phys_renders, phys_caps, render_ids, cap_ids, pw_state
+        )
+        if cur_ui_sig != self._last_ui_sig:
+            prev_sig = self._last_ui_sig
+            self._last_ui_sig = cur_ui_sig
+            if prev_sig is not None:
+                self._emit_device_change(
+                    {
+                        "type": "devicesChanged",
+                        "virtualRecreated": bool(virt_recreated),
+                        "defaultRender": self._last_effective_default.get("render") or "",
+                        "defaultCapture": self._last_effective_default.get("capture") or "",
+                    }
+                )
 
     def get_eq_curve(self, vad: str) -> dict[str, Any]:
         selected = self.store.get_selected_configs()

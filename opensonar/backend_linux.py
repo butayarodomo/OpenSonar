@@ -307,14 +307,17 @@ class LinuxAudioBackend:
         target_sink: str | None = None,
         target_source: str | None = None,
         channel_targets: dict[str, str] | None = None,
+        link_physical: bool = True,
     ) -> dict[str, Any]:
         """Create OpenSonar virtual sinks & mic source in PipeWire/PulseAudio and link to physical devices."""
-        eff_sink = target_sink or self._resolve_default_physical_sink()
+        eff_sink = target_sink or (self._resolve_default_physical_sink() if link_physical else None)
         eff_targets = dict(channel_targets or {})
 
         if not shutil.which("pactl"):
             if shutil.which("pw-cli") and shutil.which("pw-dump"):
-                return self._setup_pipewire_native(eff_sink, target_source=target_source, channel_targets=eff_targets)
+                return self._setup_pipewire_native(
+                    eff_sink, target_source=target_source, channel_targets=eff_targets, link_physical=link_physical
+                )
             return {"supported": False, "reason": "Install pulseaudio-utils or pipewire-bin"}
 
         existing_names = self._existing_virtual_names()
@@ -337,7 +340,7 @@ class LinuxAudioBackend:
                 else:
                     pactl_denied = True
                     break
-            if role_sink and not pactl_denied:
+            if link_physical and role_sink and not pactl_denied:
                 for mid in self._role_loopback_modules.pop(role.value, []):
                     _run_pactl(["unload-module", str(mid)])
                 rc_lb, out_lb = _run_pactl([
@@ -372,7 +375,9 @@ class LinuxAudioBackend:
         # LordOS & hardened PipeWire configs set pulse.allow-module-loading = false;
         # transparently create lingering virtual devices directly via PipeWire native pw-cli + pw-link.
         if pactl_denied and shutil.which("pw-cli") and shutil.which("pw-dump"):
-            return self._setup_pipewire_native(eff_sink, target_source=target_source, channel_targets=eff_targets)
+            return self._setup_pipewire_native(
+                eff_sink, target_source=target_source, channel_targets=eff_targets, link_physical=link_physical
+            )
         if pactl_denied:
             return {"supported": False, "reason": "pipewire-pulse denied module loading and pw-cli is unavailable"}
 
@@ -456,6 +461,114 @@ class LinuxAudioBackend:
                     rc, _ = _run_tool("pw-link", [str(sp), str(dp)])
                     linked = linked or (rc == 0)
         return linked
+
+    @staticmethod
+    def _monitor_channel_volumes_state(info: dict[str, Any]) -> bool | None:
+        props_list = (info.get("params") or {}).get("Props") or []
+        for entry in props_list:
+            if not isinstance(entry, dict):
+                continue
+            if "monitor.channel-volumes" in entry:
+                return bool(entry["monitor.channel-volumes"])
+            params = entry.get("params")
+            if isinstance(params, list):
+                for i in range(0, len(params) - 1, 2):
+                    if params[i] == "monitor.channel-volumes":
+                        return bool(params[i + 1])
+        return None
+
+    def inspect_dsp_pipewire_state(self) -> dict[str, Any]:
+        """Inspect live PipeWire nodes, node IDs, pre-fader flags, and DSP/bypass links in one pw-dump."""
+        if not shutil.which("pw-dump"):
+            return {"supported": False}
+        objs = self._pw_dump()
+        if not objs:
+            return {"supported": False}
+
+        nodes_by_id: dict[int, dict[str, Any]] = {}
+        sink_node_ids: dict[str, set[int]] = {}
+        source_node_ids: dict[str, set[int]] = {}
+        virtual_sinks: set[str] = set()
+        virtual_mic = False
+        pre_fader_roles: set[str] = set()
+
+        rev_sinks = {v: k for k, v in VIRTUAL_SINK_NAMES.items()}
+        dsp_in_to_role = {f"OpenSonar_DSP_In_{r}": r for r in VIRTUAL_SINK_NAMES}
+        dsp_out_to_role = {f"OpenSonar_DSP_Out_{r}": r for r in VIRTUAL_SINK_NAMES}
+
+        for obj in objs:
+            if obj.get("type") != "PipeWire:Interface:Node":
+                continue
+            nid = int(obj["id"])
+            nodes_by_id[nid] = obj
+            info = obj.get("info") or {}
+            props = info.get("props") or {}
+            mclass = str(props.get("media.class", ""))
+            nname = str(props.get("node.name", ""))
+            if not nname:
+                continue
+            if mclass == "Audio/Sink":
+                sink_node_ids.setdefault(nname, set()).add(nid)
+                if nname in rev_sinks:
+                    virtual_sinks.add(nname)
+                    if self._monitor_channel_volumes_state(info) is False:
+                        pre_fader_roles.add(rev_sinks[nname])
+            elif mclass in ("Audio/Source", "Audio/Source/Virtual"):
+                source_node_ids.setdefault(nname, set()).add(nid)
+                if nname == VIRTUAL_MIC_SOURCE:
+                    virtual_mic = True
+
+        direct_links: dict[str, set[str]] = {r: set() for r in VIRTUAL_SINK_NAMES}
+        direct_links[VirtualAudioDevice.CHAT_CAPTURE.value] = set()
+        playback_linked: dict[str, set[str]] = {r: set() for r in VIRTUAL_SINK_NAMES}
+        playback_in_linked: set[str] = set()
+        capture_in_linked: set[str] = set()
+        capture_out_linked = False
+
+        for obj in objs:
+            if obj.get("type") != "PipeWire:Interface:Link":
+                continue
+            li = obj.get("info") or {}
+            onid = li.get("output-node-id")
+            inid = li.get("input-node-id")
+            if onid is None or inid is None:
+                continue
+            out_props = (nodes_by_id.get(int(onid), {}).get("info") or {}).get("props") or {}
+            in_props = (nodes_by_id.get(int(inid), {}).get("info") or {}).get("props") or {}
+            out_name = str(out_props.get("node.name", ""))
+            in_name = str(in_props.get("node.name", ""))
+            out_class = str(out_props.get("media.class", ""))
+            in_class = str(in_props.get("media.class", ""))
+
+            if out_name in rev_sinks:
+                rk = rev_sinks[out_name]
+                if in_class == "Audio/Sink" and in_name:
+                    direct_links[rk].add(in_name)
+                elif in_name == f"OpenSonar_DSP_In_{rk}":
+                    playback_in_linked.add(rk)
+            elif out_name in dsp_out_to_role and in_class == "Audio/Sink" and in_name:
+                playback_linked[dsp_out_to_role[out_name]].add(in_name)
+            elif in_name == VIRTUAL_MIC_SOURCE:
+                if out_class in ("Audio/Source", "Audio/Source/Virtual") and out_name:
+                    direct_links[VirtualAudioDevice.CHAT_CAPTURE.value].add(out_name)
+                elif out_name == "OpenSonar_DSP_Out_chatCapture":
+                    capture_out_linked = True
+            elif in_name == "OpenSonar_DSP_In_chatCapture" and out_class in ("Audio/Source", "Audio/Source/Virtual") and out_name:
+                capture_in_linked.add(out_name)
+
+        return {
+            "supported": True,
+            "virtualSinks": virtual_sinks,
+            "virtualMic": virtual_mic,
+            "preFaderRoles": pre_fader_roles,
+            "sinkNodeIds": sink_node_ids,
+            "sourceNodeIds": source_node_ids,
+            "playbackLinked": playback_linked,
+            "playbackInLinked": playback_in_linked,
+            "captureInLinked": capture_in_linked,
+            "captureOutLinked": capture_out_linked,
+            "directBypassLinks": direct_links,
+        }
 
     def get_virtual_channel_link_targets(self) -> dict[str, set[str]]:
         """Return currently linked physical sink/source names per virtual OpenSonar channel."""
@@ -615,11 +728,12 @@ class LinuxAudioBackend:
         target_sink: str | None = None,
         target_source: str | None = None,
         channel_targets: dict[str, str] | None = None,
+        link_physical: bool = True,
     ) -> dict[str, Any]:
         """Create lingering PipeWire virtual sinks/mic via pw-cli and link each channel to its physical device."""
         existing = self._existing_virtual_names()
         created: list[str] = []
-        eff_sink = target_sink or self._resolve_default_physical_sink()
+        eff_sink = target_sink or (self._resolve_default_physical_sink() if link_physical else None)
         eff_targets = dict(channel_targets or {})
 
         for role in PLAYBACK_ROLES:
@@ -635,7 +749,7 @@ class LinuxAudioBackend:
                 if rc == 0:
                     created.append(sname)
             role_sink = eff_targets.get(role.value) or eff_sink
-            if role_sink and not str(role_sink).startswith(("OpenSonar_", "lordos_voice_")):
+            if link_physical and role_sink and not str(role_sink).startswith(("OpenSonar_", "lordos_voice_")):
                 self._pw_relink_ports(sname, "monitor", role_sink, "playback", clear_outbound=True)
 
         if VIRTUAL_MIC_SOURCE not in existing:
@@ -649,7 +763,7 @@ class LinuxAudioBackend:
                 created.append(VIRTUAL_MIC_SOURCE)
 
         mic_src = eff_targets.get(VirtualAudioDevice.CHAT_CAPTURE.value) or target_source
-        if mic_src and not str(mic_src).startswith(("OpenSonar_", "lordos_voice_")) and shutil.which("pw-link"):
+        if link_physical and mic_src and not str(mic_src).startswith(("OpenSonar_", "lordos_voice_")) and shutil.which("pw-link"):
             self._pw_relink_ports(mic_src, "capture", VIRTUAL_MIC_SOURCE, "input", clear_outbound=False, clear_inbound=True)
 
         return {

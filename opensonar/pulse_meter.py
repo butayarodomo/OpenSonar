@@ -15,6 +15,8 @@ from .backend_linux import VIRTUAL_MIC_SOURCE, VIRTUAL_SINK_NAMES
 _PA_SAMPLE_FLOAT32LE = 5
 _PA_STREAM_READY = 2
 _PA_CONTEXT_READY = 4
+_PA_CONTEXT_FAILED = 5
+_PA_CONTEXT_TERMINATED = 6
 _PA_STREAM_DONT_MOVE = 0x0200
 _PA_STREAM_PEAK_DETECT = 0x0800
 _PA_STREAM_ADJUST_LATENCY = 0x2000
@@ -64,6 +66,7 @@ class PulsePeakMeter:
         self._op_lock = threading.Lock()
         self._lock = threading.Lock()
         self._ctx_ready = False
+        self._ctx_failed = False
         self._ready_streams: set[str] = set()
         self._channel_peaks: dict[str, float] = {}
         self._channel_ts: dict[str, float] = {}
@@ -138,11 +141,15 @@ class PulsePeakMeter:
 
                 def _on_ctx_state(c_ptr, _ud) -> None:
                     try:
-                        ready = int(lp.pa_context_get_state(c_ptr)) == _PA_CONTEXT_READY
+                        st_val = int(lp.pa_context_get_state(c_ptr))
+                        ready = st_val == _PA_CONTEXT_READY
+                        failed = st_val in (_PA_CONTEXT_FAILED, _PA_CONTEXT_TERMINATED)
                     except Exception:
                         ready = False
+                        failed = True
                     with self._lock:
                         self._ctx_ready = ready
+                        self._ctx_failed = failed
 
                 ctx_cb = _STATE_CB_TYPE(_on_ctx_state)
                 self._ctx_cb = ctx_cb
@@ -159,6 +166,8 @@ class PulsePeakMeter:
                 self._ml = int(ml)
                 self._ctx = int(ctx)
                 self._started = True
+                with self._lock:
+                    self._ctx_failed = False
                 return True
             except Exception:
                 self._lp = None
@@ -251,6 +260,32 @@ class PulsePeakMeter:
                 pass
             self._retired_cbs.append((cb, scb))
 
+    def _restart_if_dead(self) -> None:
+        with self._lock:
+            dead = self._ctx_failed
+        if not dead or self._closed:
+            return
+        self.shutdown()
+        with self._op_lock:
+            self._closed = False
+            self._ctx_failed = False
+        self.start()
+
+    def reset_channels(self) -> None:
+        """Close and re-open channel monitor streams (e.g., after virtual sinks were recreated)."""
+        with self._op_lock:
+            if self._closed or not self._lp or not self._ml:
+                return
+            lp = self._lp
+            lp.pa_threaded_mainloop_lock(self._ml)
+            try:
+                for key in list(self._streams.keys()):
+                    if not key.startswith("si:"):
+                        self._close_stream_locked(key)
+                self._last_ensure_ts = 0.0
+            finally:
+                lp.pa_threaded_mainloop_unlock(self._ml)
+
     def sync_targets(
         self,
         sessions: list[dict[str, Any]],
@@ -258,6 +293,7 @@ class PulsePeakMeter:
         include_mic: bool = False,
     ) -> None:
         """Ensure virtual channel monitor streams and per-app sink-input monitor streams match current graph."""
+        self._restart_if_dead()
         with self._op_lock:
             if self._closed or not self.is_ready() or not self._lp or not self._ml:
                 return

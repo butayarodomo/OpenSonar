@@ -313,6 +313,115 @@ class TestStoreAndPureNativeUI(unittest.TestCase):
             mock_route.assert_any_call("game", "bluez_output.headset")
             mock_route.assert_any_call("chatCapture", "alsa_input.mic")
 
+    def test_auto_device_change_rebinds_same_name_reconnect_and_os_default_switch(self):
+        state = {
+            "devs": [
+                AudioDeviceInfo(id="alsa_output.pci.analog", name="Speakers", data_flow="render", is_default=False),
+                AudioDeviceInfo(id="bluez_output.headset", name="Baseus BA01", data_flow="render", is_default=False),
+                AudioDeviceInfo(id="alsa_input.mic", name="Analog Mic", data_flow="capture", channels=1, is_default=False),
+            ],
+            "pw": {
+                "supported": True,
+                "virtualSinks": {"OpenSonar_Game", "OpenSonar_Chat", "OpenSonar_Media", "OpenSonar_Aux"},
+                "virtualMic": True,
+                "preFaderRoles": {"game", "chatRender", "media", "aux"},
+                "sinkNodeIds": {
+                    "OpenSonar_Game": {10}, "OpenSonar_Chat": {11}, "OpenSonar_Media": {12}, "OpenSonar_Aux": {13},
+                    "alsa_output.pci.analog": {20}, "bluez_output.headset": {30},
+                },
+                "sourceNodeIds": {"OpenSonar_Mic": {14}, "alsa_input.mic": {21}},
+                "playbackLinked": {r: {"bluez_output.headset"} for r in ("game", "chatRender", "media", "aux")},
+                "playbackInLinked": {"game", "chatRender", "media", "aux"},
+                "captureInLinked": {"alsa_input.mic"},
+                "captureOutLinked": True,
+                "directBypassLinks": {r: set() for r in ("game", "chatRender", "media", "aux", "chatCapture")},
+            },
+            "targets": {r: "bluez_output.headset" for r in ("game", "chatRender", "media", "aux")} | {"chatCapture": "alsa_input.mic"},
+        }
+        rebind_calls = []
+        ui_events = []
+        self.audio.add_device_listener(lambda p: ui_events.append(p))
+        self.audio._bridge_active = True
+        self.audio._bridge_requested = True
+        self.audio._pre_fader_roles = {"game", "chatRender", "media", "aux"}
+
+        def fake_set_target(role, target_id, live_names=None, pre_fader=None, force_restart=False):
+            rebind_calls.append((role, target_id, force_restart))
+            state["targets"][role] = target_id
+            return True
+
+        with patch.object(self.audio.backend, "list_devices", side_effect=lambda include_virtual=True: list(state["devs"])), \
+             patch.object(self.audio.backend, "inspect_dsp_pipewire_state", side_effect=lambda: dict(state["pw"])), \
+             patch.object(self.audio.backend, "clear_direct_bypass_links"), \
+             patch.object(self.audio._dsp_bridge, "is_supported", return_value=True), \
+             patch.object(self.audio._dsp_bridge, "get_active_targets", side_effect=lambda: dict(state["targets"])), \
+             patch.object(self.audio._dsp_bridge, "has_channel_pipe", return_value=True), \
+             patch.object(self.audio._dsp_bridge, "channel_uptime", return_value=2.0), \
+             patch.object(self.audio._dsp_bridge, "set_channel_target", side_effect=fake_set_target):
+            # Initial baseline sync
+            self.audio._sync_devices_and_routing()
+            rebind_calls.clear()
+            ui_events.clear()
+
+            # 1) Same-name reconnect: bluez_output.headset gets new PipeWire node ID 31 and links dropped
+            state["pw"]["sinkNodeIds"]["bluez_output.headset"] = {31}
+            state["pw"]["playbackLinked"] = {r: set() for r in ("game", "chatRender", "media", "aux")}
+            self.audio._sync_devices_and_routing()
+            self.assertEqual(
+                sorted((r, tgt, fr) for r, tgt, fr in rebind_calls),
+                sorted((r, "bluez_output.headset", True) for r in ("aux", "chatRender", "game", "media")),
+            )
+
+            # Restore healthy links for node 31, then simulate user switching OS default physical sink to USB Headset
+            rebind_calls.clear()
+            state["pw"]["playbackLinked"] = {r: {"bluez_output.headset"} for r in ("game", "chatRender", "media", "aux")}
+            state["devs"] = [
+                AudioDeviceInfo(id="alsa_output.pci.analog", name="Speakers", data_flow="render", is_default=False),
+                AudioDeviceInfo(id="bluez_output.headset", name="Baseus BA01", data_flow="render", is_default=False),
+                AudioDeviceInfo(id="alsa_output.usb.headset", name="USB Gaming Headset", data_flow="render", is_default=True),
+                AudioDeviceInfo(id="alsa_input.mic", name="Analog Mic", data_flow="capture", channels=1, is_default=False),
+            ]
+            state["pw"]["sinkNodeIds"]["alsa_output.usb.headset"] = {40}
+            self.audio._sync_devices_and_routing()
+            self.assertEqual(self.store.get_kv("SELECTED_OUTPUT_DEVICE"), "alsa_output.usb.headset")
+            self.assertTrue(any(r == "game" and tgt == "alsa_output.usb.headset" for r, tgt, _ in rebind_calls))
+            self.assertTrue(len(ui_events) >= 1)
+
+    def test_qt_ui_auto_updates_device_combos_on_device_change_without_manual_refresh(self):
+        dev_state = {
+            "devs": [
+                AudioDeviceInfo(id="alsa_output.speakers", name="Speakers", data_flow="render", is_default=True),
+                AudioDeviceInfo(id="alsa_input.mic", name="Built-in Mic", data_flow="capture", channels=1, is_default=True),
+            ]
+        }
+        with patch.object(self.audio.backend, "list_sessions", return_value=[]), \
+             patch.object(self.audio.backend, "list_devices", side_effect=lambda include_virtual=True: list(dev_state["devs"])), \
+             patch.object(self.audio.backend, "get_active_audio_activity", return_value={"channels": {}, "sessions": set()}), \
+             patch("opensonar.ui_qt.main_window.PulsePeakMeter"):
+            ui = OpenSonarQtApp(self.store, self.audio)
+            try:
+                ui.root.show()
+                ui.app.processEvents()
+                self.assertEqual(ui.classic_faders["master"].cmb_device.count(), 1)
+                self.assertEqual(ui.classic_faders["master"].cmb_device.itemData(0), "alsa_output.speakers")
+
+                # Physical audio device changes (USB headset + USB mic connected, speakers disconnected)
+                dev_state["devs"] = [
+                    AudioDeviceInfo(id="alsa_output.usb_headset", name="HyperX Cloud USB", data_flow="render", is_default=True),
+                    AudioDeviceInfo(id="alsa_input.usb_mic", name="HyperX Cloud Mic", data_flow="capture", channels=1, is_default=True),
+                ]
+                self.audio._sync_devices_and_routing()
+                ui.app.processEvents()
+
+                # UI automatically reflects new physical output & mic without clicking Refresh Virtual Sinks
+                self.assertEqual(ui.classic_faders["master"].cmb_device.itemData(0), "alsa_output.usb_headset")
+                self.assertEqual(ui.classic_faders["game"].cmb_device.itemData(0), "alsa_output.usb_headset")
+                self.assertEqual(ui.classic_faders["chatCapture"].cmb_device.itemData(0), "alsa_input.usb_mic")
+                self.assertEqual(ui.cmb_chan_device.itemData(0), "alsa_output.usb_headset")
+                self.assertEqual(ui.cmb_mic_device.itemData(0), "alsa_input.usb_mic")
+            finally:
+                ui.close()
+
     def test_single_instance_ipc_server_commands(self):
         sock_path = Path(self.tmp.name) / "test-open-sonar.sock"
         events = []

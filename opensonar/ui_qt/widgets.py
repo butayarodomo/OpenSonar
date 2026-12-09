@@ -1180,6 +1180,13 @@ class SonarFaderStrip(QFrame):
     def setDeviceOptions(self, options: list[tuple[str, str]], selected_id: str) -> None:
         if self.cmb_device is None:
             return
+        cur_opts = [
+            (self.cmb_device.itemText(i), self.cmb_device.itemData(i))
+            for i in range(self.cmb_device.count())
+        ]
+        cur_sel = self.cmb_device.currentData() if self.cmb_device.currentIndex() >= 0 else None
+        if cur_opts == list(options) and cur_sel == selected_id:
+            return
         self._suppress_dev = True
         try:
             self.cmb_device.clear()
@@ -1195,6 +1202,10 @@ class SonarFaderStrip(QFrame):
 
     def setDeviceChoices(self, items: list[str], current: str) -> None:
         if self.cmb_device is None:
+            return
+        cur_items = [self.cmb_device.itemText(i) for i in range(self.cmb_device.count())]
+        cur_text = self.cmb_device.currentText()
+        if cur_items == list(items) and cur_text == current:
             return
         self._suppress_dev = True
         try:

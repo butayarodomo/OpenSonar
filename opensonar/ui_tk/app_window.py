@@ -90,6 +90,8 @@ class OpenSonarApp:
         self._latest_meters: dict[str, Any] = {}
         self._meter_listener = self._on_meter_packet
         self.audio.add_meter_listener(self._meter_listener)
+        self._device_listener = self._on_audio_device_event
+        self.audio.add_device_listener(self._device_listener)
 
         self._save_timer: str | None = None
         self._pending_save_role: str | None = None
@@ -568,8 +570,21 @@ class OpenSonarApp:
     def refresh_all_state(self) -> None:
         self.selected_configs = self.store.get_selected_configs()
         self.refresh_devices_and_virtual()
+        self.audio._refresh_device_baseline()
         self.refresh_sessions()
         self.switch_tab(self.active_tab)
+
+    def _on_audio_device_event(self, _payload: dict[str, Any]) -> None:
+        if self._closed:
+            return
+        try:
+            self.root.after(0, self._on_audio_devices_changed)
+        except Exception:
+            pass
+
+    def _on_audio_devices_changed(self) -> None:
+        if not self._closed:
+            self.refresh_devices_and_virtual()
 
     def refresh_devices_and_virtual(self) -> None:
         self.devices = [d.to_dict() for d in self.audio.backend.list_devices(include_virtual=True)]
@@ -593,9 +608,13 @@ class OpenSonarApp:
         sel_cap = self.store.get_kv("SELECTED_CAPTURE_DEVICE", "")
         sel_str = self.store.get_kv("SELECTED_STREAM_OUTPUT_DEVICE", "")
 
-        def _pick(mapping: dict[str, str], wanted_id: str, devs: list[dict[str, Any]]) -> str:
+        def _pick(mapping: dict[str, str], wanted_id: str, devs: list[dict[str, Any]], flow: str) -> str:
             for lbl, did in mapping.items():
                 if did == wanted_id:
+                    return lbl
+            eff_fb = self.audio._default_physical_device(flow) or ""
+            for lbl, did in mapping.items():
+                if did == eff_fb:
                     return lbl
             def_dev = next((d for d in devs if d.get("is_default")), devs[0] if devs else None)
             if def_dev:
@@ -604,10 +623,10 @@ class OpenSonarApp:
                         return lbl
             return next(iter(mapping), "")
 
-        self.var_quick_out.set(_pick(self._render_id_by_label, sel_out, renders))
+        self.var_quick_out.set(_pick(self._render_id_by_label, sel_out, renders, "render"))
         self.var_cfg_out.set(self.var_quick_out.get())
-        self.var_cfg_stream.set(_pick(self._render_id_by_label, sel_str or sel_out, renders))
-        self.var_cfg_cap.set(_pick(self._capture_id_by_label, sel_cap, captures))
+        self.var_cfg_stream.set(_pick(self._render_id_by_label, sel_str or sel_out, renders, "render"))
+        self.var_cfg_cap.set(_pick(self._capture_id_by_label, sel_cap, captures, "capture"))
 
     def _render_virtual_status(self) -> None:
         vs = self.virtual_status
@@ -1007,6 +1026,8 @@ class OpenSonarApp:
             if did:
                 self.store.set_kv("SELECTED_CAPTURE_DEVICE", did)
                 self.var_cfg_cap.set(label)
+                self.virtual_status = self.audio.set_channel_target_device(VirtualAudioDevice.CHAT_CAPTURE.value, did)
+                self._render_virtual_status()
                 self.show_toast(f"Microphone set: {label}")
         elif flow == "stream":
             did = getattr(self, "_render_id_by_label", {}).get(label, "")
@@ -1114,6 +1135,7 @@ class OpenSonarApp:
         self._closed = True
         self._force_quit = True
         self.audio.remove_meter_listener(self._meter_listener)
+        self.audio.remove_device_listener(self._device_listener)
         if self._save_timer is not None:
             try:
                 self.root.after_cancel(self._save_timer)

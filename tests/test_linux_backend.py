@@ -403,6 +403,53 @@ class TestLinuxBackend(unittest.TestCase):
             self.assertNotIn(("pw-link", ["-d", "501"]), tool_calls)
             self.assertNotIn(("pw-link", ["-d", "503"]), tool_calls)
 
+    def test_inspect_dsp_pipewire_state_detects_nodes_links_and_prefader(self):
+        pw_objs = [
+            {
+                "id": 76,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {"media.class": "Audio/Sink", "node.name": "OpenSonar_Game"},
+                    "params": {"Props": [{"params": ["monitor.channel-volumes", False]}]},
+                },
+            },
+            {
+                "id": 90,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {"media.class": "Audio/Sink", "node.name": "OpenSonar_Media"},
+                    "params": {"Props": [{"params": ["monitor.channel-volumes", True]}]},
+                },
+            },
+            {"id": 104, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Source/Virtual", "node.name": "OpenSonar_Mic"}}},
+            {"id": 123, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink", "node.name": "bluez_output.bt"}}},
+            {"id": 64, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Source", "node.name": "alsa_input.mic"}}},
+            {"id": 136, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Stream/Input/Audio", "node.name": "OpenSonar_DSP_In_game"}}},
+            {"id": 137, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Stream/Output/Audio", "node.name": "OpenSonar_DSP_Out_game"}}},
+            {"id": 140, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Stream/Input/Audio", "node.name": "OpenSonar_DSP_In_chatCapture"}}},
+            {"id": 141, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Stream/Output/Audio", "node.name": "OpenSonar_DSP_Out_chatCapture"}}},
+            {"id": 500, "type": "PipeWire:Interface:Link", "info": {"output-node-id": 76, "input-node-id": 136}},
+            {"id": 501, "type": "PipeWire:Interface:Link", "info": {"output-node-id": 137, "input-node-id": 123}},
+            {"id": 502, "type": "PipeWire:Interface:Link", "info": {"output-node-id": 64, "input-node-id": 140}},
+            {"id": 503, "type": "PipeWire:Interface:Link", "info": {"output-node-id": 141, "input-node-id": 104}},
+        ]
+
+        be = backend_linux.LinuxAudioBackend()
+        with patch("shutil.which", return_value="/usr/bin/pw-dump"), patch.object(
+            backend_linux, "_run_tool", return_value=(0, json.dumps(pw_objs))
+        ):
+            st = be.inspect_dsp_pipewire_state()
+            self.assertTrue(st["supported"])
+            self.assertEqual(st["virtualSinks"], {"OpenSonar_Game", "OpenSonar_Media"})
+            self.assertTrue(st["virtualMic"])
+            self.assertEqual(st["preFaderRoles"], {"game"})
+            self.assertEqual(st["sinkNodeIds"]["bluez_output.bt"], {123})
+            self.assertEqual(st["sourceNodeIds"]["alsa_input.mic"], {64})
+            self.assertIn("game", st["playbackInLinked"])
+            self.assertEqual(st["playbackLinked"]["game"], {"bluez_output.bt"})
+            self.assertEqual(st["captureInLinked"], {"alsa_input.mic"})
+            self.assertTrue(st["captureOutLinked"])
+
 
 if __name__ == "__main__":
     unittest.main()

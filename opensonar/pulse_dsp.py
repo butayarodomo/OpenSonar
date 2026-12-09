@@ -38,8 +38,18 @@ _PA_STREAM_DONT_MOVE = 0x0200
 _PA_STREAM_ADJUST_LATENCY = 0x2000
 
 _PA_SUBSCRIPTION_MASK_SINK = 0x0001
+_PA_SUBSCRIPTION_MASK_SOURCE = 0x0002
+_PA_SUBSCRIPTION_MASK_SERVER = 0x0080
+_PA_SUBSCRIPTION_MASK_CARD = 0x0200
 _PA_SUBSCRIPTION_EVENT_FACILITY_MASK = 0x000F
+_PA_SUBSCRIPTION_EVENT_TYPE_MASK = 0x0030
 _PA_SUBSCRIPTION_EVENT_SINK = 0x0000
+_PA_SUBSCRIPTION_EVENT_SOURCE = 0x0001
+_PA_SUBSCRIPTION_EVENT_SERVER = 0x0007
+_PA_SUBSCRIPTION_EVENT_CARD = 0x0009
+_PA_SUBSCRIPTION_EVENT_NEW = 0x0000
+_PA_SUBSCRIPTION_EVENT_CHANGE = 0x0010
+_PA_SUBSCRIPTION_EVENT_REMOVE = 0x0020
 
 _SAMPLE_RATE = 48000
 _CHANNELS = 2
@@ -95,12 +105,23 @@ class _PaSinkInfo(ctypes.Structure):
     ]
 
 
+class _PaSourceInfo(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char_p),
+        ("index", ctypes.c_uint32),
+        ("description", ctypes.c_char_p),
+    ]
+
+
 _STREAM_NOTIFY_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
 _STREAM_RW_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+_CTX_STATE_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
 _CTX_SUB_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p)
 _SINK_INFO_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(_PaSinkInfo), ctypes.c_int, ctypes.c_void_p)
+_SOURCE_INFO_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(_PaSourceInfo), ctypes.c_int, ctypes.c_void_p)
 _NULL_NOTIFY_CB = _STREAM_NOTIFY_CB()
 _NULL_RW_CB = _STREAM_RW_CB()
+_NULL_CTX_STATE_CB = _CTX_STATE_CB()
 
 _ROLE_SINK_NAMES = {
     VirtualAudioDevice.GAME.value: "OpenSonar_Game",
@@ -135,6 +156,7 @@ def _load_libpulse() -> ctypes.CDLL | None:
         lp.pa_context_unref.argtypes = [ctypes.c_void_p]
         lp.pa_context_get_state.argtypes = [ctypes.c_void_p]
         lp.pa_context_get_state.restype = ctypes.c_int
+        lp.pa_context_set_state_callback.argtypes = [ctypes.c_void_p, _CTX_STATE_CB, ctypes.c_void_p]
         lp.pa_context_set_subscribe_callback.argtypes = [ctypes.c_void_p, _CTX_SUB_CB, ctypes.c_void_p]
         lp.pa_context_subscribe.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
         lp.pa_context_subscribe.restype = ctypes.c_void_p
@@ -142,6 +164,8 @@ def _load_libpulse() -> ctypes.CDLL | None:
         lp.pa_context_get_sink_info_by_name.restype = ctypes.c_void_p
         lp.pa_context_get_sink_info_by_index.argtypes = [ctypes.c_void_p, ctypes.c_uint32, _SINK_INFO_CB, ctypes.c_void_p]
         lp.pa_context_get_sink_info_by_index.restype = ctypes.c_void_p
+        lp.pa_context_get_source_info_by_name.argtypes = [ctypes.c_void_p, ctypes.c_char_p, _SOURCE_INFO_CB, ctypes.c_void_p]
+        lp.pa_context_get_source_info_by_name.restype = ctypes.c_void_p
 
         lp.pa_operation_unref.argtypes = [ctypes.c_void_p]
 
@@ -233,8 +257,12 @@ class _PlaybackChannelBridge:
         self.silent_blocks = 0
         self.failed = False
         self.closed = False
+        self.started_at = time.monotonic()
         self._callbacks: list[Any] = []
         self._meter_tick = 0
+
+    def is_healthy(self) -> bool:
+        return not self.failed and not self.closed
 
     def _safe_dev_name(self, st: int) -> str:
         try:
@@ -269,8 +297,10 @@ class _PlaybackChannelBridge:
                     )
                     self.failed = True
                     lp.pa_stream_disconnect(st)
+                    self.bridge.notify_topology_event(f"{self.role}_out_antiloop")
             elif state in (_PA_STREAM_FAILED, _PA_STREAM_TERMINATED):
                 self.failed = True
+                self.bridge.notify_topology_event(f"{self.role}_out_ended")
 
         def _on_in_state(st: int, _ud: Any) -> None:
             if self.closed:
@@ -287,8 +317,10 @@ class _PlaybackChannelBridge:
                     )
                     self.failed = True
                     lp.pa_stream_disconnect(st)
+                    self.bridge.notify_topology_event(f"{self.role}_in_moved")
             elif state in (_PA_STREAM_FAILED, _PA_STREAM_TERMINATED):
                 self.failed = True
+                self.bridge.notify_topology_event(f"{self.role}_in_ended")
 
         def _flush_out_locked() -> None:
             ost = self.out_stream
@@ -441,9 +473,18 @@ class _CaptureChannelBridge:
         self._writer_thread: threading.Thread | None = None
         self.failed = False
         self.closed = False
+        self.started_at = time.monotonic()
         self._callbacks: list[Any] = []
         self._node_name = "OpenSonar_DSP_Out_chatCapture"
         self._meter_tick = 0
+
+    def is_healthy(self) -> bool:
+        if self.failed or self.closed:
+            return False
+        if self._pw_proc is not None and self._pw_proc.poll() is not None:
+            self.failed = True
+            return False
+        return True
 
     def _writer_loop(self) -> None:
         proc = self._pw_proc
@@ -453,6 +494,10 @@ class _CaptureChannelBridge:
             try:
                 blk = self._out_q.get(timeout=0.1)
             except queue.Empty:
+                if proc.poll() is not None and not self.closed:
+                    self.failed = True
+                    self.bridge.notify_topology_event("capture_pw_cat_exited")
+                    break
                 continue
             if blk is None:
                 break
@@ -461,6 +506,7 @@ class _CaptureChannelBridge:
                 proc.stdin.flush()
             except Exception:
                 self.failed = True
+                self.bridge.notify_topology_event("capture_pw_cat_broken")
                 break
 
     def _link_to_virtual_mic(self) -> None:
@@ -485,6 +531,8 @@ class _CaptureChannelBridge:
             time.sleep(0.05)
         if not self.closed:
             logger.warning("Could not pw-link %s -> %s", self._node_name, _VIRTUAL_MIC_SOURCE)
+            self.failed = True
+            self.bridge.notify_topology_event("capture_link_failed")
 
     def start(self) -> bool:
         if not shutil.which("pw-cat") or not shutil.which("pw-link"):
@@ -515,8 +563,10 @@ class _CaptureChannelBridge:
                 if dev != self.target_source or _is_forbidden_target(dev):
                     self.failed = True
                     lp.pa_stream_disconnect(st)
+                    self.bridge.notify_topology_event("capture_in_moved")
             elif state in (_PA_STREAM_FAILED, _PA_STREAM_TERMINATED):
                 self.failed = True
+                self.bridge.notify_topology_event("capture_in_ended")
 
         def _on_read(st: int, _nbytes: int, _ud: Any) -> None:
             if self.closed or self.failed:
@@ -658,10 +708,12 @@ class PulseDSPBridge:
         render_dsps: dict[str, Any],
         capture_dsp: Any,
         on_meter: Callable[[str, float], None] | None = None,
+        on_topology_event: Callable[[str], None] | None = None,
     ) -> None:
         self.render_dsps = render_dsps
         self.capture_dsp = capture_dsp
         self.on_meter = on_meter
+        self.on_topology_event = on_topology_event
 
         self._lp: ctypes.CDLL | None = None
         self._ml: int | None = None
@@ -675,6 +727,14 @@ class PulseDSPBridge:
         self._pre_fader_roles: set[str] = set()
         self._callbacks: list[Any] = []
         self._sink_idx_to_role: dict[int, str] = {}
+        self._mic_source_idx: int | None = None
+
+    def notify_topology_event(self, reason: str = "") -> None:
+        if self.on_topology_event:
+            try:
+                self.on_topology_event(reason)
+            except Exception:
+                pass
 
     def is_supported(self) -> bool:
         return _load_libpulse() is not None
@@ -706,23 +766,41 @@ class PulseDSPBridge:
 
     def active_playback_roles(self) -> set[str]:
         with self._lock:
-            return {r for r, p in self._playback_pipes.items() if not p.failed and not p.closed}
+            return {r for r, p in self._playback_pipes.items() if p.is_healthy()}
 
     def is_capture_active(self) -> bool:
         with self._lock:
-            return bool(self._capture_pipe and not self._capture_pipe.failed and not self._capture_pipe.closed)
+            return bool(self._capture_pipe and self._capture_pipe.is_healthy())
+
+    def has_channel_pipe(self, role: str) -> bool:
+        with self._lock:
+            if role == VirtualAudioDevice.CHAT_CAPTURE.value:
+                return self._capture_pipe is not None
+            return role in self._playback_pipes
+
+    def channel_uptime(self, role: str) -> float:
+        with self._lock:
+            if role == VirtualAudioDevice.CHAT_CAPTURE.value:
+                pipe = self._capture_pipe
+            else:
+                pipe = self._playback_pipes.get(role)
+            if not pipe or pipe.closed:
+                return 0.0
+            return max(0.0, time.monotonic() - pipe.started_at)
 
     def get_active_targets(self) -> dict[str, str]:
         with self._lock:
-            out = {r: p.target_sink for r, p in self._playback_pipes.items() if not p.failed and not p.closed}
-            if self._capture_pipe and not self._capture_pipe.failed and not self._capture_pipe.closed:
+            out = {r: p.target_sink for r, p in self._playback_pipes.items() if p.is_healthy()}
+            if self._capture_pipe and self._capture_pipe.is_healthy():
                 out[VirtualAudioDevice.CHAT_CAPTURE.value] = self._capture_pipe.target_source
             return out
 
     def _ensure_started(self) -> bool:
         with self._lock:
             if self._started:
-                return self._is_ctx_ready()
+                if self._is_ctx_ready():
+                    return True
+                self.stop()
             lp = _load_libpulse()
             if not lp:
                 return False
@@ -742,8 +820,20 @@ class PulseDSPBridge:
                 lp.pa_threaded_mainloop_free(ml)
                 return False
 
+            def _on_ctx_state(c_ptr: int, _ud: Any) -> None:
+                try:
+                    st_val = int(lp.pa_context_get_state(c_ptr))
+                except Exception:
+                    st_val = _PA_CONTEXT_FAILED
+                if st_val in (_PA_CONTEXT_FAILED, _PA_CONTEXT_TERMINATED):
+                    self.notify_topology_event("context_lost")
+
+            cb_ctx = _CTX_STATE_CB(_on_ctx_state)
+            self._callbacks.append(cb_ctx)
+            lp.pa_context_set_state_callback(ctx, cb_ctx, None)
             lp.pa_context_connect(ctx, None, 0, None)
             if lp.pa_threaded_mainloop_start(ml) != 0:
+                lp.pa_context_set_state_callback(ctx, _NULL_CTX_STATE_CB, None)
                 lp.pa_context_unref(ctx)
                 lp.pa_threaded_mainloop_free(ml)
                 return False
@@ -794,27 +884,59 @@ class PulseDSPBridge:
                 avg = int(lp.pa_cvolume_avg(ctypes.byref(info.volume)))
                 self._channel_gains[role] = clamp(float(lp.pa_sw_volume_to_linear(avg)), 0.0, 1.5)
 
+        def _on_source_info(_ctx, info_ptr, eol, _ud) -> None:
+            if eol != 0 or not info_ptr:
+                return
+            info = info_ptr.contents
+            name = info.name.decode("utf-8", "ignore") if info.name else ""
+            if name == _VIRTUAL_MIC_SOURCE:
+                self._mic_source_idx = int(info.index)
+
         def _on_sub(_ctx, ev_type: int, idx: int, _ud) -> None:
-            if (ev_type & _PA_SUBSCRIPTION_EVENT_FACILITY_MASK) == _PA_SUBSCRIPTION_EVENT_SINK:
-                if int(idx) in self._sink_idx_to_role:
+            fac = ev_type & _PA_SUBSCRIPTION_EVENT_FACILITY_MASK
+            op_t = ev_type & _PA_SUBSCRIPTION_EVENT_TYPE_MASK
+            if fac == _PA_SUBSCRIPTION_EVENT_SINK:
+                is_virt_sink = int(idx) in self._sink_idx_to_role
+                if is_virt_sink and op_t != _PA_SUBSCRIPTION_EVENT_REMOVE:
                     op = lp.pa_context_get_sink_info_by_index(self._ctx, int(idx), cb_info, None)
                     if op:
                         lp.pa_operation_unref(op)
+                if is_virt_sink and op_t == _PA_SUBSCRIPTION_EVENT_CHANGE:
+                    return
+                self.notify_topology_event("sink_event")
+            elif fac == _PA_SUBSCRIPTION_EVENT_SOURCE:
+                if self._mic_source_idx is not None and int(idx) == self._mic_source_idx and op_t == _PA_SUBSCRIPTION_EVENT_CHANGE:
+                    return
+                self.notify_topology_event("source_event")
+            elif fac in (_PA_SUBSCRIPTION_EVENT_SERVER, _PA_SUBSCRIPTION_EVENT_CARD):
+                self.notify_topology_event("server_or_card_event")
 
         cb_info = _SINK_INFO_CB(_on_sink_info)
+        cb_src_info = _SOURCE_INFO_CB(_on_source_info)
         cb_sub = _CTX_SUB_CB(_on_sub)
-        self._callbacks.extend([cb_info, cb_sub])
+        self._callbacks.extend([cb_info, cb_src_info, cb_sub])
 
+        sub_mask = (
+            _PA_SUBSCRIPTION_MASK_SINK
+            | _PA_SUBSCRIPTION_MASK_SOURCE
+            | _PA_SUBSCRIPTION_MASK_SERVER
+            | _PA_SUBSCRIPTION_MASK_CARD
+        )
         lp.pa_threaded_mainloop_lock(self._ml)
         try:
             lp.pa_context_set_subscribe_callback(self._ctx, cb_sub, None)
-            op_sub = lp.pa_context_subscribe(self._ctx, _PA_SUBSCRIPTION_MASK_SINK, None, None)
+            op_sub = lp.pa_context_subscribe(self._ctx, sub_mask, None, None)
             if op_sub:
                 lp.pa_operation_unref(op_sub)
             for sname in _ROLE_SINK_NAMES.values():
                 op = lp.pa_context_get_sink_info_by_name(self._ctx, sname.encode("utf-8"), cb_info, None)
                 if op:
                     lp.pa_operation_unref(op)
+            op_mic = lp.pa_context_get_source_info_by_name(
+                self._ctx, _VIRTUAL_MIC_SOURCE.encode("utf-8"), cb_src_info, None
+            )
+            if op_mic:
+                lp.pa_operation_unref(op_mic)
         finally:
             lp.pa_threaded_mainloop_unlock(self._ml)
 
@@ -870,11 +992,13 @@ class PulseDSPBridge:
                 results[VirtualAudioDevice.CHAT_CAPTURE.value] = False
         return results
 
-    def _start_playback_role(self, role: str, source_monitor: str, target_sink: str) -> bool:
+    def _start_playback_role(
+        self, role: str, source_monitor: str, target_sink: str, force_restart: bool = False
+    ) -> bool:
         if not self._lp or not self._ml or not self._ctx:
             return False
         cur = self._playback_pipes.get(role)
-        if cur and not cur.failed and not cur.closed and cur.target_sink == target_sink:
+        if cur and not force_restart and cur.is_healthy() and cur.target_sink == target_sink:
             cur.pre_fader_monitor = role in self._pre_fader_roles
             return True
         if cur:
@@ -906,10 +1030,11 @@ class PulseDSPBridge:
             finally:
                 self._lp.pa_threaded_mainloop_unlock(self._ml)
 
-    def _start_capture_role(self, target_source: str) -> bool:
-        if self._capture_pipe and not self._capture_pipe.failed and not self._capture_pipe.closed:
+    def _start_capture_role(self, target_source: str, force_restart: bool = False) -> bool:
+        if self._capture_pipe and not force_restart and self._capture_pipe.is_healthy():
             if self._capture_pipe.target_source == target_source:
                 return True
+        if self._capture_pipe:
             self._capture_pipe.stop()
             self._capture_pipe = None
 
@@ -919,12 +1044,22 @@ class PulseDSPBridge:
             return True
         return False
 
+    def stop_channel(self, role: str) -> None:
+        with self._lock:
+            if role == VirtualAudioDevice.CHAT_CAPTURE.value:
+                if self._capture_pipe:
+                    self._capture_pipe.stop()
+                    self._capture_pipe = None
+            elif role in self._playback_pipes:
+                self._stop_playback_role(role)
+
     def set_channel_target(
         self,
         role: str,
         target_device_id: str,
         live_names: set[str] | None = None,
         pre_fader: bool | None = None,
+        force_restart: bool = False,
     ) -> bool:
         if not target_device_id or _is_forbidden_target(target_device_id):
             return False
@@ -935,7 +1070,7 @@ class PulseDSPBridge:
 
         with self._lock:
             if role == VirtualAudioDevice.CHAT_CAPTURE.value:
-                return self._start_capture_role(target_device_id)
+                return self._start_capture_role(target_device_id, force_restart=force_restart)
             sname = _ROLE_SINK_NAMES.get(role)
             if not sname:
                 return False
@@ -943,12 +1078,14 @@ class PulseDSPBridge:
                 self._pre_fader_roles.add(role)
             elif pre_fader is False:
                 self._pre_fader_roles.discard(role)
-            ok = self._start_playback_role(role, f"{sname}.monitor", target_device_id)
+            ok = self._start_playback_role(role, f"{sname}.monitor", target_device_id, force_restart=force_restart)
             return ok
 
     def stop(self) -> None:
         with self._lock:
             self._started = False
+            self._sink_idx_to_role.clear()
+            self._mic_source_idx = None
             pipes = list(self._playback_pipes.values())
             self._playback_pipes.clear()
             cap = self._capture_pipe
@@ -969,6 +1106,7 @@ class PulseDSPBridge:
                 for p in pipes:
                     p.stop_locked()
                 if ctx:
+                    lp.pa_context_set_state_callback(ctx, _NULL_CTX_STATE_CB, None)
                     lp.pa_context_disconnect(ctx)
                     lp.pa_context_unref(ctx)
                 lp.pa_threaded_mainloop_unlock(ml)

@@ -62,7 +62,11 @@ class BackupSwitchView(QWidget):
         self._prio_capture: list[str] = []
         self._sel_out = ""
         self._sel_cap = ""
+        self._eff_out = ""
+        self._eff_cap = ""
         self._sel_stream = ""
+        self._offline_prio_render: list[str] = []
+        self._offline_prio_capture: list[str] = []
         self._suppress = False
 
         lay = QVBoxLayout(self)
@@ -307,10 +311,14 @@ class BackupSwitchView(QWidget):
         fb_boot: bool,
         link_all: bool,
         virtual_status: dict[str, Any],
+        eff_out: str = "",
+        eff_cap: str = "",
     ) -> None:
         self._devices = list(devices)
         self._sel_out = sel_out
         self._sel_cap = sel_cap
+        self._eff_out = eff_out or sel_out
+        self._eff_cap = eff_cap or sel_cap
         self._sel_stream = sel_stream
         self._excluded = set(excluded)
         self._prio_render = list(prio_render)
@@ -323,15 +331,19 @@ class BackupSwitchView(QWidget):
             self.sw_link_all.setChecked(link_all, emit=False)
 
             renders = [d for d in self._devices if d["data_flow"] == "render"]
-            self.cmb_stream.clear()
-            sel_idx = 0
-            for idx, d in enumerate(renders):
-                lbl = f"{d['name']} [{d['sample_rate']}Hz]"
-                self.cmb_stream.addItem(lbl, d["id"])
-                if d["id"] == (sel_stream or sel_out):
-                    sel_idx = idx
-            if renders:
-                self.cmb_stream.setCurrentIndex(sel_idx)
+            stream_opts = [(f"{d['name']} [{d['sample_rate']}Hz]", d["id"]) for d in renders]
+            target_stream = sel_stream or self._eff_out
+            cur_opts = [(self.cmb_stream.itemText(i), self.cmb_stream.itemData(i)) for i in range(self.cmb_stream.count())]
+            cur_sel = self.cmb_stream.currentData() if self.cmb_stream.currentIndex() >= 0 else None
+            if cur_opts != stream_opts or cur_sel != target_stream:
+                self.cmb_stream.clear()
+                sel_idx = 0
+                for idx, (lbl, did) in enumerate(stream_opts):
+                    self.cmb_stream.addItem(lbl, did)
+                    if did == target_stream:
+                        sel_idx = idx
+                if stream_opts:
+                    self.cmb_stream.setCurrentIndex(sel_idx)
         finally:
             self._suppress = False
 
@@ -358,15 +370,19 @@ class BackupSwitchView(QWidget):
 
     def _populate_lists(self) -> None:
         for is_render, panel, prio, active_id in (
-            (True, self.render_panel, self._prio_render, self._sel_out),
-            (False, self.capture_panel, self._prio_capture, self._sel_cap),
+            (True, self.render_panel, self._prio_render, self._eff_out),
+            (False, self.capture_panel, self._prio_capture, self._eff_cap),
         ):
             flow = "render" if is_render else "capture"
             act, exc = self._ordered_devices(flow, prio)
+            act_ids = {d["id"] for d in act}
+            offline = [did for did in prio if did not in act_ids and did not in self._excluded]
             if is_render:
                 self._prio_render = [d["id"] for d in act]
+                self._offline_prio_render = offline
             else:
                 self._prio_capture = [d["id"] for d in act]
+                self._offline_prio_capture = offline
 
             lp: QListWidget = panel["prio"]
             le: QListWidget = panel["excl"]
@@ -469,16 +485,22 @@ class BackupSwitchView(QWidget):
 
                 pool = phys_captures if rk == "chatCapture" else phys_renders
                 eff_id = str(info.get("targetDevice") or info.get("customTarget") or "")
-                cmb_tgt.clear()
-                sel_idx = 0
-                for i, d in enumerate(pool):
-                    cmb_tgt.addItem(d["name"], d["id"])
-                    if d["id"] == eff_id:
-                        sel_idx = i
-                if pool:
-                    cmb_tgt.setCurrentIndex(sel_idx)
+                pool_opts = [(d["name"], d["id"]) for d in pool]
+                cur_opts = [(cmb_tgt.itemText(i), cmb_tgt.itemData(i)) for i in range(cmb_tgt.count())]
+                cur_sel = cmb_tgt.currentData() if cmb_tgt.currentIndex() >= 0 else None
+                if cur_opts != pool_opts or cur_sel != eff_id:
+                    cmb_tgt.clear()
+                    sel_idx = 0
+                    for i, (dname, did) in enumerate(pool_opts):
+                        cmb_tgt.addItem(dname, did)
+                        if did == eff_id:
+                            sel_idx = i
+                    if pool_opts:
+                        cmb_tgt.setCurrentIndex(sel_idx)
         finally:
             self._suppress = prev_sup
 
     def export_fallback_lists(self) -> tuple[list[str], list[str], list[str]]:
-        return list(self._prio_render), list(self._prio_capture), sorted(self._excluded)
+        pr = list(self._prio_render) + [d for d in self._offline_prio_render if d not in self._prio_render]
+        pc = list(self._prio_capture) + [d for d in self._offline_prio_capture if d not in self._prio_capture]
+        return pr, pc, sorted(self._excluded)

@@ -163,6 +163,7 @@ class _IpcSignalBridge(QObject):
     showRequested = pyqtSignal()
     quitRequested = pyqtSignal()
     refreshRequested = pyqtSignal()
+    deviceChangeRequested = pyqtSignal(object)
 
 
 class OpenSonarQtApp:
@@ -211,6 +212,7 @@ class OpenSonarQtApp:
         self._ipc_bridge.showRequested.connect(self.show_window, Qt.ConnectionType.QueuedConnection)
         self._ipc_bridge.quitRequested.connect(self.quit_app, Qt.ConnectionType.QueuedConnection)
         self._ipc_bridge.refreshRequested.connect(self.refresh_devices_and_virtual, Qt.ConnectionType.QueuedConnection)
+        self._ipc_bridge.deviceChangeRequested.connect(self._on_audio_devices_changed, Qt.ConnectionType.QueuedConnection)
 
         self.active_tab = "mixer"
         self.active_role = VirtualAudioDevice.GAME.value
@@ -223,6 +225,8 @@ class OpenSonarQtApp:
         self._latest_meters: dict[str, Any] = {}
         self._meter_listener = self._on_meter_packet
         self.audio.add_meter_listener(self._meter_listener)
+        self._device_listener = self._on_audio_device_event
+        self.audio.add_device_listener(self._device_listener)
 
         self._activity_lock = threading.Lock()
         self._live_channels: dict[str, bool] = {}
@@ -999,7 +1003,7 @@ class OpenSonarQtApp:
         self.view_backup.setOsDefaultRequested.connect(self._set_os_default_output)
         self.view_backup.exportPipewireRequested.connect(self._export_dsp_config)
         self.view_backup.openSoundSettingsRequested.connect(self._open_os_sound_settings)
-        self.view_backup.kvBoolChanged.connect(lambda k, v: self.store.set_kv(k, "true" if v else "false"))
+        self.view_backup.kvBoolChanged.connect(self._on_backup_kv_bool_changed)
 
     # ------------------------------------------------------------------ Navigation & State Sync
     def switch_tab(self, tab_key: str) -> None:
@@ -1053,8 +1057,41 @@ class OpenSonarQtApp:
     def refresh_all_state(self) -> None:
         self.selected_configs = self.store.get_selected_configs()
         self.refresh_devices_and_virtual()
+        self.audio._refresh_device_baseline()
         self.refresh_sessions()
         self.switch_tab(self.active_tab)
+
+    def _on_audio_device_event(self, payload: dict[str, Any]) -> None:
+        if not self._closed:
+            self._ipc_bridge.deviceChangeRequested.emit(payload)
+
+    def _on_audio_devices_changed(self, payload: Any) -> None:
+        if self._closed:
+            return
+        self.refresh_devices_and_virtual()
+        if isinstance(payload, dict) and payload.get("virtualRecreated"):
+            self._pulse_meter.reset_channels()
+            self.refresh_sessions()
+        elif self._ui_visible:
+            self._pulse_meter.sync_targets(
+                self.sessions,
+                force_channels=True,
+                include_mic=(self.active_tab == VirtualAudioDevice.CHAT_CAPTURE.value),
+            )
+        if self._ui_visible and isinstance(payload, dict):
+            def_out = str(payload.get("defaultRender") or "")
+            def_cap = str(payload.get("defaultCapture") or "")
+            out_name = next((d["name"] for d in self.devices if d["id"] == def_out), def_out)
+            cap_name = next((d["name"] for d in self.devices if d["id"] == def_cap), def_cap)
+            if out_name:
+                self.show_toast(f"Audio device active: {out_name}")
+            elif cap_name:
+                self.show_toast(f"Microphone active: {cap_name}")
+
+    def _on_backup_kv_bool_changed(self, key: str, val: bool) -> None:
+        self.store.set_kv(key, "true" if val else "false")
+        if key == "IS_FALLBACK_ENABLED":
+            self.audio._on_dsp_topology_event("fallback_toggle")
 
     def refresh_devices_and_virtual(self) -> None:
         self.devices = [d.to_dict() for d in self.audio.backend.list_devices(include_virtual=True)]
@@ -1091,20 +1128,23 @@ class OpenSonarQtApp:
         sel_out = self.store.get_kv("SELECTED_OUTPUT_DEVICE", "")
         sel_str = self.store.get_kv("SELECTED_STREAM_OUTPUT_DEVICE", "")
 
-        def _pick_id(wanted_id: str, devs: list[dict[str, Any]]) -> str:
+        def _pick_id(wanted_id: str, devs: list[dict[str, Any]], flow: str) -> str:
             if any(d["id"] == wanted_id for d in devs):
                 return wanted_id
+            eff_fb = self.audio._default_physical_device(flow) or ""
+            if any(d["id"] == eff_fb for d in devs):
+                return eff_fb
             def_dev = next((d for d in devs if d.get("is_default")), devs[0] if devs else None)
             return def_dev["id"] if def_dev else ""
 
-        def _pick_lbl(mapping: dict[str, str], wanted_id: str, devs: list[dict[str, Any]]) -> str:
-            wid = _pick_id(wanted_id, devs)
+        def _pick_lbl(mapping: dict[str, str], wanted_id: str, devs: list[dict[str, Any]], flow: str) -> str:
+            wid = _pick_id(wanted_id, devs, flow)
             for lbl, did in mapping.items():
                 if did == wid:
                     return lbl
             return next(iter(mapping), "")
 
-        eff_out_id = _pick_id(sel_out, renders)
+        eff_out_id = _pick_id(sel_out, renders, "render")
         render_opts = [(d["name"], d["id"]) for d in renders]
         cap_opts = [(d["name"], d["id"]) for d in captures]
 
@@ -1113,12 +1153,12 @@ class OpenSonarQtApp:
             tgt = self.audio.get_effective_channel_target(r.value) or eff_out_id
             self.classic_faders[r.value].setDeviceOptions(render_opts, tgt)
         mic_tgt = self.audio.get_effective_channel_target(VirtualAudioDevice.CHAT_CAPTURE.value) or _pick_id(
-            self.store.get_kv("SELECTED_CAPTURE_DEVICE", ""), captures
+            self.store.get_kv("SELECTED_CAPTURE_DEVICE", ""), captures, "capture"
         )
         self.classic_faders["chatCapture"].setDeviceOptions(cap_opts, mic_tgt)
 
-        out_lbl = _pick_lbl(self._render_id_by_label, sel_out, renders)
-        str_lbl = _pick_lbl(self._render_id_by_label, sel_str or sel_out, renders)
+        out_lbl = _pick_lbl(self._render_id_by_label, sel_out, renders, "render")
+        str_lbl = _pick_lbl(self._render_id_by_label, sel_str or sel_out, renders, "render")
         self.stream_faders[("monitoring", "master")].setDeviceChoices(r_labels, out_lbl)
         self.stream_faders[("streaming", "master")].setDeviceChoices(r_labels, str_lbl)
         self._sync_channel_device_combos()
@@ -1129,26 +1169,34 @@ class OpenSonarQtApp:
         self._suppress_ui = True
         try:
             # Playback channel tab combo (direct physical devices only)
-            self.cmb_chan_device.clear()
             chan_tgt = self.audio.get_effective_channel_target(self.active_role) or ""
-            sel_idx = 0
-            for idx, d in enumerate(renders):
-                self.cmb_chan_device.addItem(d["name"], d["id"])
-                if d["id"] == chan_tgt:
-                    sel_idx = idx
-            if renders:
-                self.cmb_chan_device.setCurrentIndex(sel_idx)
+            chan_opts = [(d["name"], d["id"]) for d in renders]
+            cur_chan_opts = [(self.cmb_chan_device.itemText(i), self.cmb_chan_device.itemData(i)) for i in range(self.cmb_chan_device.count())]
+            cur_chan_sel = self.cmb_chan_device.currentData() if self.cmb_chan_device.currentIndex() >= 0 else None
+            if cur_chan_opts != chan_opts or cur_chan_sel != chan_tgt:
+                self.cmb_chan_device.clear()
+                sel_idx = 0
+                for idx, (dname, did) in enumerate(chan_opts):
+                    self.cmb_chan_device.addItem(dname, did)
+                    if did == chan_tgt:
+                        sel_idx = idx
+                if chan_opts:
+                    self.cmb_chan_device.setCurrentIndex(sel_idx)
 
             # Mic tab combo (direct physical microphones only)
-            self.cmb_mic_device.clear()
             mic_tgt = self.audio.get_effective_channel_target(VirtualAudioDevice.CHAT_CAPTURE.value) or ""
-            mic_idx = 0
-            for idx, d in enumerate(captures):
-                self.cmb_mic_device.addItem(d["name"], d["id"])
-                if d["id"] == mic_tgt:
-                    mic_idx = idx
-            if captures:
-                self.cmb_mic_device.setCurrentIndex(mic_idx)
+            mic_opts = [(d["name"], d["id"]) for d in captures]
+            cur_mic_opts = [(self.cmb_mic_device.itemText(i), self.cmb_mic_device.itemData(i)) for i in range(self.cmb_mic_device.count())]
+            cur_mic_sel = self.cmb_mic_device.currentData() if self.cmb_mic_device.currentIndex() >= 0 else None
+            if cur_mic_opts != mic_opts or cur_mic_sel != mic_tgt:
+                self.cmb_mic_device.clear()
+                mic_idx = 0
+                for idx, (dname, did) in enumerate(mic_opts):
+                    self.cmb_mic_device.addItem(dname, did)
+                    if did == mic_tgt:
+                        mic_idx = idx
+                if mic_opts:
+                    self.cmb_mic_device.setCurrentIndex(mic_idx)
         finally:
             self._suppress_ui = prev_sup
 
@@ -1188,6 +1236,8 @@ class OpenSonarQtApp:
             fb_boot=self.store.get_bool("IS_FALLBACK_ON_REBOOT_ENABLED", True),
             link_all=self.store.get_bool("IS_RENDER_LINK_ALL_ENABLED", False),
             virtual_status=self.virtual_status,
+            eff_out=self.audio._default_physical_device("render") or "",
+            eff_cap=self.audio._default_physical_device("capture") or "",
         )
 
     @staticmethod
@@ -1681,6 +1731,7 @@ class OpenSonarQtApp:
         self.store.set_kv("FALLBACK_DEVICES_RENDER", pr)
         self.store.set_kv("FALLBACK_DEVICES_CAPTURE", pc)
         self.store.set_kv("EXCLUDED_DEVICES", exc)
+        self.audio._on_dsp_topology_event("fallback_lists_changed")
         self.show_toast("Updated Backup Device Switch priority & exclusions")
 
     def _set_os_default_output(self) -> None:
@@ -1940,6 +1991,7 @@ class OpenSonarQtApp:
         self._anim_timer.stop()
         self._session_timer.stop()
         self.audio.remove_meter_listener(self._meter_listener)
+        self.audio.remove_device_listener(self._device_listener)
         if self._save_timer.isActive():
             self._save_timer.stop()
             self._flush_config_save()
