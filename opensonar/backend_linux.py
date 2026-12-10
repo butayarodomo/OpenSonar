@@ -477,8 +477,26 @@ class LinuxAudioBackend:
                         return bool(params[i + 1])
         return None
 
+    @staticmethod
+    def _sink_volume_state(info: dict[str, Any]) -> tuple[float, bool] | None:
+        props_list = (info.get("params") or {}).get("Props") or []
+        for entry in props_list:
+            if not isinstance(entry, dict):
+                continue
+            cvols = entry.get("channelVolumes")
+            if isinstance(cvols, list) and cvols:
+                try:
+                    min_ch = min(float(v) for v in cvols)
+                    raw_master = entry.get("volume")
+                    master = float(raw_master) if raw_master is not None else 1.0
+                    muted = bool(entry.get("mute", False)) or bool(entry.get("softMute", False))
+                    return (max(0.0, min_ch * master), muted)
+                except (TypeError, ValueError):
+                    return None
+        return None
+
     def inspect_dsp_pipewire_state(self) -> dict[str, Any]:
-        """Inspect live PipeWire nodes, node IDs, pre-fader flags, and DSP/bypass links in one pw-dump."""
+        """Inspect live PipeWire nodes, node IDs, volumes, pre-fader flags, and DSP/bypass links in one pw-dump."""
         if not shutil.which("pw-dump"):
             return {"supported": False}
         objs = self._pw_dump()
@@ -488,6 +506,7 @@ class LinuxAudioBackend:
         nodes_by_id: dict[int, dict[str, Any]] = {}
         sink_node_ids: dict[str, set[int]] = {}
         source_node_ids: dict[str, set[int]] = {}
+        sink_volumes: dict[str, tuple[float, bool]] = {}
         virtual_sinks: set[str] = set()
         virtual_mic = False
         pre_fader_roles: set[str] = set()
@@ -509,6 +528,9 @@ class LinuxAudioBackend:
                 continue
             if mclass == "Audio/Sink":
                 sink_node_ids.setdefault(nname, set()).add(nid)
+                vol_st = self._sink_volume_state(info)
+                if vol_st is not None:
+                    sink_volumes[nname] = vol_st
                 if nname in rev_sinks:
                     virtual_sinks.add(nname)
                     if self._monitor_channel_volumes_state(info) is False:
@@ -563,6 +585,7 @@ class LinuxAudioBackend:
             "preFaderRoles": pre_fader_roles,
             "sinkNodeIds": sink_node_ids,
             "sourceNodeIds": source_node_ids,
+            "sinkVolumes": sink_volumes,
             "playbackLinked": playback_linked,
             "playbackInLinked": playback_in_linked,
             "captureInLinked": capture_in_linked,
@@ -1090,6 +1113,68 @@ class LinuxAudioBackend:
                         if sname == VIRTUAL_MIC_SOURCE:
                             active_channels["chatCapture"] = True
         return {"channels": active_channels, "sessions": active_sessions}
+
+    def ensure_physical_sink_unity(
+        self,
+        sink_name: str,
+        *,
+        min_ratio: float = 0.99,
+        known_state: tuple[float, bool] | None = None,
+    ) -> bool:
+        """Ensure a physical playback sink is unmuted and at >=100% so OpenSonar Master controls full range.
+
+        Bluetooth A2DP sinks (HW_VOLUME_CTRL / AVRCP) and newly created PipeWire routes often
+        initialize at 40% (-23.88 dB / 0.064) or 80%, while OS volume keys and OpenSonar faders
+        only act on OpenSonar's virtual sinks. Returns True if volume/mute was updated.
+        """
+        if not sink_name or str(sink_name).startswith(("OpenSonar_", "lordos_voice_")):
+            return False
+        if known_state is not None:
+            lin_vol, is_muted = known_state
+            if not is_muted and float(lin_vol) >= (min_ratio ** 3):
+                return False
+
+        changed = False
+        if shutil.which("pactl"):
+            rc_v, out_v = _run_pactl(["get-sink-volume", sink_name])
+            if rc_v != 0:
+                return False
+            pct_matches = re.findall(r"(\d+(?:[.,]\d+)?)\s*%", out_v)
+            ratio = (
+                min(float(m.replace(",", ".")) for m in pct_matches) / 100.0
+                if pct_matches
+                else None
+            )
+            rc_m, out_m = _run_pactl(["get-sink-mute", sink_name])
+            muted = rc_m == 0 and ("yes" in out_m.lower() or ": true" in out_m.lower())
+
+            if ratio is None or ratio < min_ratio:
+                rc_set, _ = _run_pactl(["set-sink-volume", sink_name, "100%"])
+                changed = changed or (rc_set == 0)
+            if muted:
+                rc_um, _ = _run_pactl(["set-sink-mute", sink_name, "0"])
+                changed = changed or (rc_um == 0)
+            return changed
+
+        if shutil.which("wpctl") and shutil.which("pw-dump"):
+            nid = self._pw_node_id_by_name(self._pw_dump(), sink_name)
+            if nid is None:
+                return False
+            rc_v, out_v = _run_tool("wpctl", ["get-volume", str(nid)])
+            if rc_v != 0:
+                return False
+            m_vol = re.search(r"Volume:\s*([0-9]+(?:[.,][0-9]+)?)", out_v)
+            vol = float(m_vol.group(1).replace(",", ".")) if m_vol else None
+            muted = "MUTED" in out_v.upper()
+
+            if vol is None or vol < min_ratio:
+                rc_set, _ = _run_tool("wpctl", ["set-volume", str(nid), "1.000"])
+                changed = changed or (rc_set == 0)
+            if muted:
+                rc_um, _ = _run_tool("wpctl", ["set-mute", str(nid), "0"])
+                changed = changed or (rc_um == 0)
+            return changed
+        return False
 
     def apply_channel_volume(self, role: str, linear_gain: float, muted: bool) -> None:
         is_mic = role == VirtualAudioDevice.CHAT_CAPTURE.value

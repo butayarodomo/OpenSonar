@@ -100,6 +100,7 @@ class AudioManager:
         self._last_effective_default: dict[str, str | None] = {"render": None, "capture": None}
         self._last_render_node_ids: dict[str, tuple[int, ...]] = {}
         self._last_cap_node_ids: dict[str, tuple[int, ...]] = {}
+        self._sink_unity_settle_until: dict[str, float] = {}
         self._last_ui_sig: Any = None
 
         self._fallback_thread = threading.Thread(target=self._fallback_loop, daemon=True)
@@ -400,6 +401,27 @@ class AudioManager:
         flow = "capture" if role == VirtualAudioDevice.CHAT_CAPTURE.value else "render"
         return self._default_physical_device(flow, devs=devs)
 
+    def _ensure_physical_sinks_unity(
+        self,
+        sink_names: set[str] | list[str],
+        *,
+        register_settle: bool = False,
+        sink_volumes: dict[str, tuple[float, bool]] | None = None,
+    ) -> None:
+        now = time.monotonic()
+        seen: set[str] = set()
+        for raw_name in sink_names:
+            sname = str(raw_name or "").strip()
+            if not sname or sname in seen or self._is_virtual_or_internal_id(sname):
+                continue
+            seen.add(sname)
+            if register_settle:
+                # Re-check briefly after bind so delayed Bluetooth AVRCP/WirePlumber volume restores stay at 100%.
+                self._sink_unity_settle_until[sname] = now + 6.0
+            known = sink_volumes.get(sname) if sink_volumes else None
+            if self.backend.ensure_physical_sink_unity(sname, known_state=known):
+                logger.info("Normalized physical output sink %s volume to 100%% (0 dB)", sname)
+
     def set_channel_target_device(self, role: str, device_id: str) -> dict[str, Any]:
         """Set or clear physical output/input device for an individual virtual channel."""
         mapping = self.get_channel_physical_devices()
@@ -411,6 +433,8 @@ class AudioManager:
         self.store.set_kv("CHANNEL_PHYSICAL_DEVICES", mapping)
         eff = self.get_effective_channel_target(role)
         if eff:
+            if role != VirtualAudioDevice.CHAT_CAPTURE.value:
+                self._ensure_physical_sinks_unity({eff}, register_settle=True)
             if self._bridge_active and self._dsp_bridge.is_supported():
                 live_sinks, live_sources = self.backend.list_live_sink_and_source_names()
                 avail = live_sources if role == VirtualAudioDevice.CHAT_CAPTURE.value else live_sinks
@@ -482,6 +506,16 @@ class AudioManager:
                 if active_roles:
                     self.backend.clear_direct_bypass_links(active_roles)
                     logger.info("Live DSP engine active for channels: %s", sorted(active_roles))
+                self._ensure_physical_sinks_unity(
+                    {tgt for rk, tgt in resolved.items() if rk != VirtualAudioDevice.CHAT_CAPTURE.value and tgt},
+                    register_settle=True,
+                )
+            elif self._bridge_active:
+                self._ensure_physical_sinks_unity(
+                    {tgt for rk, tgt in channel_targets.items() if rk != VirtualAudioDevice.CHAT_CAPTURE.value and tgt}
+                    | ({target_out} if target_out else set()),
+                    register_settle=True,
+                )
             self.apply_os_volumes()
             self._refresh_device_baseline()
             self._emit_meters()
@@ -657,6 +691,8 @@ class AudioManager:
                 logger.warning("Sample playback stream failed: %s", exc)
         else:
             out_dev = self._default_physical_device("render")
+            if out_dev:
+                self._ensure_physical_sinks_unity({out_dev}, register_settle=False)
             self._pulse_audition.open_output("sample", out_dev, 2, self.sample_rate, self._render_sample_block)
         return {"playing": sample_id, "role": self._sample_role, "bypass": self._sample_bypass}
 
@@ -722,6 +758,7 @@ class AudioManager:
         out_dev = self._default_physical_device("render")
         if not in_dev or not out_dev:
             return {"monitoring": False, "error": "Audio device unavailable"}
+        self._ensure_physical_sinks_unity({out_dev}, register_settle=False)
         while not self._mic_mon_q.empty():
             try:
                 self._mic_mon_q.get_nowait()
@@ -873,6 +910,8 @@ class AudioManager:
             self._mic_stream.start()
         else:
             out_dev = self._default_physical_device("render")
+            if out_dev:
+                self._ensure_physical_sinks_unity({out_dev}, register_settle=False)
             self._pulse_audition.open_output("mic_play", out_dev, 2, self.sample_rate, _render_mic_loop)
         return {"playing": True, "hasRecording": True, "durationSec": round(len(buf) / self.sample_rate, 2)}
 
@@ -998,6 +1037,7 @@ class AudioManager:
                     if self._bridge_active:
                         self._bridge_error = ""
                         self._pre_fader_roles = self.backend.set_virtual_sink_monitor_volumes(False)
+                        self._dsp_bridge.refresh_sink_watches()
                         self.apply_os_volumes()
                         virt_recreated = True
                         pw_state = self.backend.inspect_dsp_pipewire_state()
@@ -1024,6 +1064,9 @@ class AudioManager:
                 live_sources = cap_ids | {VIRTUAL_MIC_SOURCE}
 
             custom_map = self.get_channel_physical_devices()
+            newly_bound_sinks: set[str] = set()
+            settle_sinks: set[str] = set()
+            now_mono = time.monotonic()
             for role in ALL_ROLES:
                 rk = role.value
                 is_cap = role == VirtualAudioDevice.CHAT_CAPTURE
@@ -1054,21 +1097,30 @@ class AudioManager:
                     continue
 
                 cur_tgt = dsp_targets.get(rk)
-                needs_rebind = (cur_tgt != eff) or virt_recreated
-                if not needs_rebind and self._dsp_bridge.has_channel_pipe(rk) and rk not in dsp_targets:
-                    needs_rebind = True
-                if not needs_rebind and pw_state.get("supported"):
-                    prev_nodes = (self._last_cap_node_ids if is_cap else self._last_render_node_ids).get(eff)
-                    cur_nodes = tuple(sorted((pw_state["sourceNodeIds"] if is_cap else pw_state["sinkNodeIds"]).get(eff, ())))
-                    if prev_nodes and cur_nodes and cur_nodes != prev_nodes:
+                if dsp_supported:
+                    needs_rebind = (cur_tgt != eff) or virt_recreated
+                    if not needs_rebind and self._dsp_bridge.has_channel_pipe(rk) and rk not in dsp_targets:
                         needs_rebind = True
-                    elif self._dsp_bridge.channel_uptime(rk) >= 0.55:
-                        if is_cap:
-                            if eff not in pw_state["captureInLinked"] or not pw_state["captureOutLinked"]:
-                                needs_rebind = True
-                        else:
-                            if rk not in pw_state["playbackInLinked"] or eff not in pw_state["playbackLinked"].get(rk, set()):
-                                needs_rebind = True
+                    if not needs_rebind and pw_state.get("supported"):
+                        prev_nodes = (self._last_cap_node_ids if is_cap else self._last_render_node_ids).get(eff)
+                        cur_nodes = tuple(sorted((pw_state["sourceNodeIds"] if is_cap else pw_state["sinkNodeIds"]).get(eff, ())))
+                        if prev_nodes and cur_nodes and cur_nodes != prev_nodes:
+                            needs_rebind = True
+                        elif self._dsp_bridge.channel_uptime(rk) >= 0.55:
+                            if is_cap:
+                                if eff not in pw_state["captureInLinked"] or not pw_state["captureOutLinked"]:
+                                    needs_rebind = True
+                            else:
+                                if rk not in pw_state["playbackInLinked"] or eff not in pw_state["playbackLinked"].get(rk, set()):
+                                    needs_rebind = True
+                else:
+                    needs_rebind = virt_recreated or (live_links.get(rk) != {eff})
+
+                if not is_cap:
+                    if needs_rebind:
+                        newly_bound_sinks.add(eff)
+                    elif now_mono <= self._sink_unity_settle_until.get(eff, 0.0):
+                        settle_sinks.add(eff)
 
                 if dsp_supported:
                     if rk in dsp_targets and not needs_rebind:
@@ -1091,6 +1143,17 @@ class AudioManager:
                             self.backend.route_virtual_channel_to_device(rk, eff)
                 elif live_links.get(rk) != {eff}:
                     self.backend.route_virtual_channel_to_device(rk, eff)
+
+            sink_vols = pw_state.get("sinkVolumes") if pw_state.get("supported") else None
+            if newly_bound_sinks:
+                self._ensure_physical_sinks_unity(newly_bound_sinks, register_settle=True, sink_volumes=sink_vols)
+            if settle_sinks - newly_bound_sinks:
+                self._ensure_physical_sinks_unity(
+                    settle_sinks - newly_bound_sinks, register_settle=False, sink_volumes=sink_vols
+                )
+            for sname in list(self._sink_unity_settle_until.keys()):
+                if sname not in render_ids or now_mono > self._sink_unity_settle_until[sname]:
+                    self._sink_unity_settle_until.pop(sname, None)
 
         self._known_render_ids = set(render_ids)
         self._known_cap_ids = set(cap_ids)

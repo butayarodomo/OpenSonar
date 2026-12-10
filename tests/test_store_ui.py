@@ -422,6 +422,87 @@ class TestStoreAndPureNativeUI(unittest.TestCase):
             finally:
                 ui.close()
 
+    def test_auto_detect_normalizes_bluetooth_sink_and_catches_delayed_avrcp_drop(self):
+        state = {
+            "devs": [
+                AudioDeviceInfo(id="alsa_input.mic", name="Analog Mic", data_flow="capture", channels=1, is_default=True),
+            ],
+            "pw": {
+                "supported": True,
+                "virtualSinks": {"OpenSonar_Game", "OpenSonar_Chat", "OpenSonar_Media", "OpenSonar_Aux"},
+                "virtualMic": True,
+                "preFaderRoles": {"game", "chatRender", "media", "aux"},
+                "sinkNodeIds": {
+                    "OpenSonar_Game": {10}, "OpenSonar_Chat": {11}, "OpenSonar_Media": {12}, "OpenSonar_Aux": {13},
+                },
+                "sourceNodeIds": {"OpenSonar_Mic": {14}, "alsa_input.mic": {21}},
+                "sinkVolumes": {},
+                "playbackLinked": {r: set() for r in ("game", "chatRender", "media", "aux")},
+                "playbackInLinked": set(),
+                "captureInLinked": {"alsa_input.mic"},
+                "captureOutLinked": True,
+                "directBypassLinks": {r: set() for r in ("game", "chatRender", "media", "aux", "chatCapture")},
+            },
+            "targets": {"chatCapture": "alsa_input.mic"},
+        }
+        norm_calls = []
+        self.audio._bridge_active = True
+        self.audio._bridge_requested = True
+        self.audio._pre_fader_roles = {"game", "chatRender", "media", "aux"}
+
+        def fake_set_target(role, target_id, live_names=None, pre_fader=None, force_restart=False):
+            state["targets"][role] = target_id
+            if role != "chatCapture":
+                state["pw"]["playbackInLinked"].add(role)
+                state["pw"]["playbackLinked"][role] = {target_id}
+            return True
+
+        def fake_ensure_unity(sink_name, *, min_ratio=0.99, known_state=None):
+            norm_calls.append((sink_name, known_state))
+            if known_state is not None and not known_state[1] and known_state[0] >= (min_ratio ** 3):
+                return False
+            state["pw"]["sinkVolumes"][sink_name] = (1.0, False)
+            return True
+
+        with patch.object(self.audio.backend, "list_devices", side_effect=lambda include_virtual=True: list(state["devs"])), \
+             patch.object(self.audio.backend, "inspect_dsp_pipewire_state", side_effect=lambda: dict(state["pw"])), \
+             patch.object(self.audio.backend, "clear_direct_bypass_links"), \
+             patch.object(self.audio.backend, "ensure_physical_sink_unity", side_effect=fake_ensure_unity), \
+             patch.object(self.audio._dsp_bridge, "is_supported", return_value=True), \
+             patch.object(self.audio._dsp_bridge, "get_active_targets", side_effect=lambda: dict(state["targets"])), \
+             patch.object(self.audio._dsp_bridge, "has_channel_pipe", side_effect=lambda rk: rk in state["targets"]), \
+             patch.object(self.audio._dsp_bridge, "channel_uptime", return_value=2.0), \
+             patch.object(self.audio._dsp_bridge, "set_channel_target", side_effect=fake_set_target):
+            self.audio._sync_devices_and_routing()
+            self.assertEqual(norm_calls, [])
+
+            # Olike SF9 connects with WirePlumber/AVRCP initial volume 40% (0.064)
+            state["devs"].append(
+                AudioDeviceInfo(id="bluez_output.olike_sf9", name="Olike SF9", data_flow="render", is_default=False)
+            )
+            state["pw"]["sinkNodeIds"]["bluez_output.olike_sf9"] = {108}
+            state["pw"]["sinkVolumes"]["bluez_output.olike_sf9"] = (0.064, False)
+
+            self.audio._sync_devices_and_routing()
+            self.assertEqual(state["targets"]["media"], "bluez_output.olike_sf9")
+            self.assertEqual(norm_calls[-1], ("bluez_output.olike_sf9", (0.064, False)))
+            self.assertEqual(state["pw"]["sinkVolumes"]["bluez_output.olike_sf9"], (1.0, False))
+
+            # Delayed AVRCP volume sync drops Olike SF9 back to 40% within settle window -> healed to 100%
+            norm_calls.clear()
+            state["pw"]["sinkVolumes"]["bluez_output.olike_sf9"] = (0.064, False)
+            self.audio._sync_devices_and_routing()
+            self.assertEqual(norm_calls[-1], ("bluez_output.olike_sf9", (0.064, False)))
+            self.assertEqual(state["pw"]["sinkVolumes"]["bluez_output.olike_sf9"], (1.0, False))
+
+            # After settle window expires, manual speaker reduction is respected without fighting
+            norm_calls.clear()
+            self.audio._sink_unity_settle_until["bluez_output.olike_sf9"] = 0.0
+            state["pw"]["sinkVolumes"]["bluez_output.olike_sf9"] = (0.216, False)
+            self.audio._sync_devices_and_routing()
+            self.assertEqual(norm_calls, [])
+            self.assertEqual(state["pw"]["sinkVolumes"]["bluez_output.olike_sf9"], (0.216, False))
+
     def test_single_instance_ipc_server_commands(self):
         sock_path = Path(self.tmp.name) / "test-open-sonar.sock"
         events = []

@@ -728,6 +728,8 @@ class PulseDSPBridge:
         self._callbacks: list[Any] = []
         self._sink_idx_to_role: dict[int, str] = {}
         self._mic_source_idx: int | None = None
+        self._cb_sink_info: Any = None
+        self._cb_src_info: Any = None
 
     def notify_topology_event(self, reason: str = "") -> None:
         if self.on_topology_event:
@@ -914,6 +916,8 @@ class PulseDSPBridge:
         cb_info = _SINK_INFO_CB(_on_sink_info)
         cb_src_info = _SOURCE_INFO_CB(_on_source_info)
         cb_sub = _CTX_SUB_CB(_on_sub)
+        self._cb_sink_info = cb_info
+        self._cb_src_info = cb_src_info
         self._callbacks.extend([cb_info, cb_src_info, cb_sub])
 
         sub_mask = (
@@ -928,17 +932,39 @@ class PulseDSPBridge:
             op_sub = lp.pa_context_subscribe(self._ctx, sub_mask, None, None)
             if op_sub:
                 lp.pa_operation_unref(op_sub)
-            for sname in _ROLE_SINK_NAMES.values():
-                op = lp.pa_context_get_sink_info_by_name(self._ctx, sname.encode("utf-8"), cb_info, None)
-                if op:
-                    lp.pa_operation_unref(op)
-            op_mic = lp.pa_context_get_source_info_by_name(
-                self._ctx, _VIRTUAL_MIC_SOURCE.encode("utf-8"), cb_src_info, None
-            )
-            if op_mic:
-                lp.pa_operation_unref(op_mic)
+            self._query_virtual_watch_locked()
         finally:
             lp.pa_threaded_mainloop_unlock(self._ml)
+
+    def _query_virtual_watch_locked(self) -> None:
+        if not self._lp or not self._ctx:
+            return
+        if self._cb_sink_info:
+            for sname in _ROLE_SINK_NAMES.values():
+                op = self._lp.pa_context_get_sink_info_by_name(
+                    self._ctx, sname.encode("utf-8"), self._cb_sink_info, None
+                )
+                if op:
+                    self._lp.pa_operation_unref(op)
+        if self._cb_src_info:
+            op_mic = self._lp.pa_context_get_source_info_by_name(
+                self._ctx, _VIRTUAL_MIC_SOURCE.encode("utf-8"), self._cb_src_info, None
+            )
+            if op_mic:
+                self._lp.pa_operation_unref(op_mic)
+
+    def refresh_sink_watches(self) -> None:
+        """Re-resolve virtual sink/mic indices after PipeWire virtual devices are recreated."""
+        with self._lock:
+            if not self._started or not self._lp or not self._ml or not self._is_ctx_ready():
+                return
+            self._sink_idx_to_role.clear()
+            self._mic_source_idx = None
+            self._lp.pa_threaded_mainloop_lock(self._ml)
+            try:
+                self._query_virtual_watch_locked()
+            finally:
+                self._lp.pa_threaded_mainloop_unlock(self._ml)
 
     def start_channels(
         self,
@@ -1086,6 +1112,8 @@ class PulseDSPBridge:
             self._started = False
             self._sink_idx_to_role.clear()
             self._mic_source_idx = None
+            self._cb_sink_info = None
+            self._cb_src_info = None
             pipes = list(self._playback_pipes.values())
             self._playback_pipes.clear()
             cap = self._capture_pipe

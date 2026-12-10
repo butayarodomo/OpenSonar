@@ -450,6 +450,79 @@ class TestLinuxBackend(unittest.TestCase):
             self.assertEqual(st["captureInLinked"], {"alsa_input.mic"})
             self.assertTrue(st["captureOutLinked"])
 
+    def test_ensure_physical_sink_unity_and_sink_volumes_parsing(self):
+        pw_objs = [
+            {
+                "id": 108,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {"media.class": "Audio/Sink", "node.name": "bluez_output.olike"},
+                    "params": {"Props": [{"volume": 1.0, "mute": False, "channelVolumes": [0.064, 0.064]}]},
+                },
+            },
+        ]
+        be = backend_linux.LinuxAudioBackend()
+
+        with patch("shutil.which", return_value="/usr/bin/pw-dump"), patch.object(
+            backend_linux, "_run_tool", return_value=(0, json.dumps(pw_objs))
+        ):
+            st = be.inspect_dsp_pipewire_state()
+            self.assertEqual(st["sinkVolumes"]["bluez_output.olike"], (0.064, False))
+
+        # Skips virtual/internal sinks and already-unity sinks
+        self.assertFalse(be.ensure_physical_sink_unity("OpenSonar_Media"))
+        self.assertFalse(be.ensure_physical_sink_unity("lordos_voice_reference"))
+        self.assertFalse(be.ensure_physical_sink_unity("bluez_output.olike", known_state=(1.0, False)))
+
+        # pactl path: normalizes 40% (-23,88 dB locale format) & unmutes
+        pactl_calls = []
+        vol_state = {"pct": "40%", "mute": "yes"}
+
+        def fake_pactl(args, timeout=3.0):
+            pactl_calls.append(args)
+            if args == ["get-sink-volume", "bluez_output.olike"]:
+                return 0, f"Volume: front-left: 26214 /  {vol_state['pct']} / -23,88 dB,   front-right: 26214 /  {vol_state['pct']} / -23,88 dB\n"
+            if args == ["get-sink-mute", "bluez_output.olike"]:
+                return 0, f"Mute: {vol_state['mute']}\n"
+            if args == ["set-sink-volume", "bluez_output.olike", "100%"]:
+                vol_state["pct"] = "100%"
+                return 0, ""
+            if args == ["set-sink-mute", "bluez_output.olike", "0"]:
+                vol_state["mute"] = "no"
+                return 0, ""
+            return 0, ""
+
+        with patch("shutil.which", return_value="/usr/bin/pactl"), patch.object(
+            backend_linux, "_run_pactl", side_effect=fake_pactl
+        ):
+            self.assertTrue(be.ensure_physical_sink_unity("bluez_output.olike", known_state=(0.064, False)))
+            self.assertIn(["set-sink-volume", "bluez_output.olike", "100%"], pactl_calls)
+            self.assertIn(["set-sink-mute", "bluez_output.olike", "0"], pactl_calls)
+            pactl_calls.clear()
+            self.assertFalse(be.ensure_physical_sink_unity("bluez_output.olike"))
+            self.assertNotIn(["set-sink-volume", "bluez_output.olike", "100%"], pactl_calls)
+
+        # wpctl fallback path when pactl is unavailable
+        wp_calls = []
+
+        def fake_which_no_pactl(cmd):
+            return None if cmd == "pactl" else f"/usr/bin/{cmd}"
+
+        def fake_tool(cmd, args, timeout=3.0):
+            wp_calls.append((cmd, args))
+            if cmd == "pw-dump":
+                return 0, json.dumps(pw_objs)
+            if cmd == "wpctl" and args == ["get-volume", "108"]:
+                return 0, "Volume: 0.40 [MUTED]\n"
+            return 0, ""
+
+        with patch("shutil.which", side_effect=fake_which_no_pactl), patch.object(
+            backend_linux, "_run_tool", side_effect=fake_tool
+        ):
+            self.assertTrue(be.ensure_physical_sink_unity("bluez_output.olike"))
+            self.assertIn(("wpctl", ["set-volume", "108", "1.000"]), wp_calls)
+            self.assertIn(("wpctl", ["set-mute", "108", "0"]), wp_calls)
+
 
 if __name__ == "__main__":
     unittest.main()
