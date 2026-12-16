@@ -509,30 +509,34 @@ class _CaptureChannelBridge:
                 self.bridge.notify_topology_event("capture_pw_cat_broken")
                 break
 
-    def _link_to_virtual_mic(self) -> None:
+    def _link_to_virtual_mic(self) -> bool:
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and not self.closed:
-            r1 = subprocess.run(
-                ["pw-link", f"{self._node_name}:output_FL", f"{_VIRTUAL_MIC_SOURCE}:input_FL"],
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-                check=False,
-            )
-            r2 = subprocess.run(
-                ["pw-link", f"{self._node_name}:output_FR", f"{_VIRTUAL_MIC_SOURCE}:input_FR"],
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-                check=False,
-            )
-            if r1.returncode == 0 or r2.returncode == 0:
-                return
+            try:
+                r1 = subprocess.run(
+                    ["pw-link", f"{self._node_name}:output_FL", f"{_VIRTUAL_MIC_SOURCE}:input_FL"],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    check=False,
+                )
+                r2 = subprocess.run(
+                    ["pw-link", f"{self._node_name}:output_FR", f"{_VIRTUAL_MIC_SOURCE}:input_FR"],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    check=False,
+                )
+                if r1.returncode == 0 or r2.returncode == 0:
+                    return True
+            except (subprocess.SubprocessError, OSError) as exc:
+                logger.debug("pw-link capture retry error: %s", exc)
             time.sleep(0.05)
         if not self.closed:
             logger.warning("Could not pw-link %s -> %s", self._node_name, _VIRTUAL_MIC_SOURCE)
             self.failed = True
             self.bridge.notify_topology_event("capture_link_failed")
+        return False
 
     def start(self) -> bool:
         if not shutil.which("pw-cat") or not shutil.which("pw-link"):
@@ -662,7 +666,9 @@ class _CaptureChannelBridge:
 
         self._writer_thread = threading.Thread(target=self._writer_loop, daemon=True)
         self._writer_thread.start()
-        self._link_to_virtual_mic()
+        if not self._link_to_virtual_mic():
+            self.stop()
+            return False
         return True
 
     def stop(self) -> None:
@@ -686,18 +692,27 @@ class _CaptureChannelBridge:
             self._out_q.put_nowait(None)
         except Exception:
             pass
-        if self._pw_proc:
+        proc = self._pw_proc
+        self._pw_proc = None
+        if proc is not None:
             try:
-                if self._pw_proc.stdin:
-                    self._pw_proc.stdin.close()
-                self._pw_proc.terminate()
-                self._pw_proc.wait(timeout=1.0)
+                if proc.stdin:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
             except Exception:
                 try:
-                    self._pw_proc.kill()
+                    proc.kill()
+                    proc.wait(timeout=1.0)
                 except Exception:
                     pass
-            self._pw_proc = None
+        wt = self._writer_thread
+        self._writer_thread = None
+        if wt is not None and wt.is_alive() and wt is not threading.current_thread():
+            wt.join(timeout=0.5)
 
 
 class PulseDSPBridge:

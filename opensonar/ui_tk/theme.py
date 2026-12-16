@@ -156,11 +156,13 @@ class ScrollableFrame(tk.Frame):
 
     def _pointer_inside(self, event: tk.Event) -> bool:
         w = getattr(event, "widget", None)
-        if w is None or not str(w).startswith(str(self.winfo_toplevel())):
+        if w is None:
             return False
-        if w.winfo_toplevel() is not self.winfo_toplevel():
+        try:
+            top = self.winfo_toplevel()
+            return str(w).startswith(str(top)) and (w.winfo_toplevel() is top)
+        except tk.TclError:
             return False
-        return True
 
     def _on_global_wheel(self, event: tk.Event) -> None:
         if _is_modifier_held(event) or not self._pointer_inside(event) or not self.winfo_ismapped():
@@ -430,10 +432,11 @@ class VerticalFaderStrip(tk.Frame):
         c.tag_raise("handle")
 
     def _redraw(self) -> None:
-        self.lbl_pct.configure(text=f"{int(round(self._volume * 100))}%")
         if self._muted:
+            self.lbl_pct.configure(text="MUTED", fg=DANGER)
             self.btn_mute.configure(text="MUTED", bg=DANGER, fg="#ffffff")
         else:
+            self.lbl_pct.configure(text=f"{int(round(self._volume * 100))}%", fg=self.color)
             self.btn_mute.configure(text="MUTE", bg="#232c3c", fg=MUTED)
         if self.btn_enable is not None:
             if self._enabled:

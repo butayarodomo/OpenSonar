@@ -65,6 +65,21 @@ def qss_gradient(c1: str, c2: str, horizontal: bool = True, mid: str | None = No
     return f"qlineargradient({coords}, stop:0 {c1}, stop:1 {c2})"
 
 
+def best_text_on_gradient(c1: str, c2: str) -> str:
+    """Return high-contrast text hex (#091018 or #FFFFFF) for a two-stop gradient background."""
+    def _lum(hex_col: str) -> float:
+        qc = QColor(hex_col)
+        if not qc.isValid():
+            return 0.5
+        vals = []
+        for comp in (qc.redF(), qc.greenF(), qc.blueF()):
+            vals.append(comp / 12.92 if comp <= 0.03928 else ((comp + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * vals[0] + 0.7152 * vals[1] + 0.0722 * vals[2]
+
+    avg_lum = 0.5 * (_lum(c1) + _lum(c2))
+    return "#091018" if avg_lum >= 0.34 else "#FFFFFF"
+
+
 def role_gradient_pair(role_key: str, fallback: str | None = None) -> tuple[str, str]:
     """Return the (start, end) hex pair for a role or derive one from a fallback accent."""
     if role_key in ROLE_GRADIENTS:

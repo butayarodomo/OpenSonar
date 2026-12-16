@@ -29,6 +29,7 @@ from .theme import (
     TEXT_MUTED,
     TEXT_PRIMARY,
     TEXT_SECONDARY,
+    best_text_on_gradient,
     qss_gradient,
     role_gradient_pair,
     ui_font,
@@ -86,6 +87,7 @@ class PresetBrowserDialog(QDialog):
         on_select: Callable[[str], None],
         on_toggle_fav: Callable[[str], None],
         on_delete: Callable[[str], None],
+        selected_modified: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"Sonar Presets — {role_label}")
@@ -98,6 +100,7 @@ class PresetBrowserDialog(QDialog):
         self._configs = list(configs)
         self._filtered: list[dict[str, Any]] = []
         self._selected_id = selected_id
+        self._selected_modified = bool(selected_modified)
         self._filter_mode = "all"
         self.on_select = on_select
         self.on_toggle_fav = on_toggle_fav
@@ -170,20 +173,28 @@ class PresetBrowserDialog(QDialog):
         self._set_filter_mode("all")
         self.search_edit.setFocus()
 
-    def update_configs(self, configs: list[dict[str, Any]], selected_id: str) -> None:
+    def update_configs(
+        self,
+        configs: list[dict[str, Any]],
+        selected_id: str,
+        selected_modified: bool | None = None,
+    ) -> None:
         self._configs = list(configs)
         self._selected_id = selected_id
+        if selected_modified is not None:
+            self._selected_modified = bool(selected_modified)
         self._refresh_list()
 
     def _set_filter_mode(self, mode: str) -> None:
         self._filter_mode = mode
         c1, c2 = role_gradient_pair(self._role_key, self._accent)
+        fg_act = best_text_on_gradient(c1, c2)
         grad_bg = qss_gradient(c1, c2)
         for m, btn in self._filter_btns.items():
             active = m == mode
             if active:
                 btn.setStyleSheet(
-                    f"QPushButton {{ background-color: {grad_bg}; color: #0B0E14; border: none; "
+                    f"QPushButton {{ background-color: {grad_bg}; color: {fg_act}; border: none; "
                     f"border-radius: 6px; padding: 5px 12px; font-size: 11px; font-weight: 700; }}"
                 )
             else:
@@ -214,7 +225,10 @@ class PresetBrowserDialog(QDialog):
         for idx, c in enumerate(self._filtered):
             star = "★" if c.get("isFavorite") else "☆"
             kind = "Factory" if c.get("isPreset") else "Custom"
-            active_tag = "   ● ACTIVE" if c["id"] == self._selected_id else ""
+            if c["id"] == self._selected_id:
+                active_tag = "   ● ACTIVE (Modified)" if self._selected_modified else "   ● ACTIVE"
+            else:
+                active_tag = ""
             item = QListWidgetItem(f"{star}  {c['name']}   [{kind}]{active_tag}")
             item.setData(Qt.ItemDataRole.UserRole, c["id"])
             self.list_widget.addItem(item)
@@ -242,6 +256,10 @@ class PresetBrowserDialog(QDialog):
             return
         self.btn_fav.setEnabled(True)
         self.btn_apply.setEnabled(True)
+        if item["id"] == self._selected_id and self._selected_modified:
+            self.btn_apply.setText("Restore Preset")
+        else:
+            self.btn_apply.setText("Apply Preset")
         self.btn_fav.setText("☆ Unfavorite" if item.get("isFavorite") else "★ Favorite")
         self.btn_del.setEnabled(not bool(item.get("isPreset")))
 

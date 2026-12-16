@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -200,18 +199,33 @@ def export_sonar_payload(config_row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def parse_sonar_import_payload(payload: dict[str, Any], fallback_vad: str | None = None) -> tuple[str, str, dict[str, Any]]:
-    """Accept either OpenSonar export wrapper or raw Sonar config JSON."""
-    if "metadata" in payload and "data" in payload and isinstance(payload["data"], dict):
-        inner = payload["data"]
-        vad = inner.get("virtualAudioDevice") or fallback_vad or VirtualAudioDevice.GAME.value
-        name = str(payload["metadata"].get("name") or "Imported Config")
-        raw_cfg = inner.get("data") if isinstance(inner.get("data"), dict) else inner
+def parse_sonar_import_payload(payload: Any, fallback_vad: str | None = None) -> tuple[str, str, dict[str, Any]]:
+    """Accept either OpenSonar export wrapper, raw Sonar config JSON, or single-item preset array."""
+    if isinstance(payload, list):
+        if not payload or not isinstance(payload[0], dict):
+            raise ValueError("Preset JSON list does not contain a valid config object")
+        payload = payload[0]
+    if not isinstance(payload, dict):
+        raise ValueError("Preset JSON must be a JSON object")
+
+    if isinstance(payload.get("configs"), list) and payload["configs"]:
+        first = payload["configs"][0]
+        if isinstance(first, dict):
+            payload = first
+
+    meta = payload.get("metadata")
+    inner_data = payload.get("data")
+    if isinstance(meta, dict) and isinstance(inner_data, dict):
+        vad = str(inner_data.get("virtualAudioDevice") or fallback_vad or VirtualAudioDevice.GAME.value)
+        name = str(meta.get("name") or "Imported Config").strip() or "Imported Config"
+        raw_cfg = inner_data.get("data") if isinstance(inner_data.get("data"), dict) else inner_data
     else:
-        vad = str(payload.get("virtualAudioDevice") or fallback_vad or VirtualAudioDevice.GAME.value)
-        name = str(payload.get("name") or "Imported Config")
-        raw_cfg = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        vad = str(payload.get("virtualAudioDevice") or payload.get("vad") or fallback_vad or VirtualAudioDevice.GAME.value)
+        name = str(payload.get("name") or (meta.get("name") if isinstance(meta, dict) else "") or "Imported Config").strip() or "Imported Config"
+        raw_cfg = inner_data if isinstance(inner_data, dict) else payload
 
     if vad not in {e.value for e in VirtualAudioDevice}:
-        vad = VirtualAudioDevice.GAME.value
-    return name, vad, sanitize_config_data(vad, raw_cfg)
+        vad = fallback_vad if fallback_vad in {e.value for e in VirtualAudioDevice} else VirtualAudioDevice.GAME.value
+    if not isinstance(raw_cfg, dict):
+        raw_cfg = {}
+    return name, str(vad), sanitize_config_data(str(vad), raw_cfg)

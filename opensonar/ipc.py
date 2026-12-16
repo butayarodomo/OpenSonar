@@ -11,6 +11,9 @@ from typing import Callable
 
 
 def default_socket_path() -> Path:
+    override = os.environ.get("OPENSONAR_SOCKET_PATH", "").strip()
+    if override:
+        return Path(override)
     base = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
     return base / f"open-sonar-{os.getuid()}.sock"
 
@@ -53,6 +56,7 @@ class SingleInstanceServer:
         self._on_upgrade_bg = on_upgrade_bg
         self.sock_path = Path(sock_path) if sock_path else default_socket_path()
         self._sock: socket.socket | None = None
+        self._bound = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -70,6 +74,10 @@ class SingleInstanceServer:
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             srv.bind(str(self.sock_path))
+            try:
+                os.chmod(self.sock_path, 0o600)
+            except OSError:
+                pass
             srv.listen(8)
             srv.settimeout(0.4)
         except OSError:
@@ -80,6 +88,7 @@ class SingleInstanceServer:
             return False
 
         self._sock = srv
+        self._bound = True
         self._stop.clear()
         self._thread = threading.Thread(target=self._serve_loop, daemon=True)
         self._thread.start()
@@ -129,8 +138,13 @@ class SingleInstanceServer:
             except OSError:
                 pass
             self._sock = None
-        try:
-            if self.sock_path.exists():
-                self.sock_path.unlink()
-        except OSError:
-            pass
+        if self._thread is not None and self._thread.is_alive() and self._thread is not threading.current_thread():
+            self._thread.join(timeout=1.0)
+        self._thread = None
+        if self._bound:
+            self._bound = False
+            try:
+                if self.sock_path.exists():
+                    self.sock_path.unlink()
+            except OSError:
+                pass

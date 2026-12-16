@@ -6,7 +6,14 @@ from unittest.mock import patch
 import numpy as np
 
 from opensonar import dsp
-from opensonar.models import FilterType, default_capture_config, default_render_config
+from opensonar.models import (
+    FilterType,
+    clamp,
+    default_capture_config,
+    default_render_config,
+    safe_float,
+    sanitize_config_data,
+)
 
 
 class TestDSP(unittest.TestCase):
@@ -194,6 +201,114 @@ class TestDSP(unittest.TestCase):
         self.assertGreater(float(np.sqrt(np.mean(out_sp[1400:] ** 2))), 0.0005)
         out_sp_stereo = proc_sp.process(stereo)
         self.assertGreater(_band_mag(out_sp_stereo, 80.0), _band_mag(out_flat, 80.0) * 1.2)
+
+    def test_nan_inf_inputs_and_filter_params_never_poison_state(self):
+        self.assertEqual(safe_float(None, 1.5), 1.5)
+        self.assertEqual(safe_float("not-a-number", -3.0), -3.0)
+        self.assertEqual(safe_float(float("nan"), 0.0), 0.0)
+        self.assertEqual(clamp(float("nan"), -12.0, 12.0, default=0.0), 0.0)
+        self.assertEqual(clamp(None, 20.0, 20000.0, default=1000.0), 1000.0)
+
+        dirty_cfg = sanitize_config_data(
+            "game",
+            {
+                "generalGain": None,
+                "reverbGainDB": float("nan"),
+                "parametricEQ": {
+                    "enabled": True,
+                    "filter1": {"frequency": float("nan"), "gain": float("nan"), "qFactor": None, "type": "peakingEQ"},
+                },
+            },
+        )
+        self.assertEqual(dirty_cfg["generalGain"], 0.0)
+        self.assertEqual(dirty_cfg["reverbGainDB"], -6.0)
+        self.assertEqual(dirty_cfg["parametricEQ"]["filter1"]["gain"], 0.0)
+
+        for bad_fs in (0.0, -48000.0, float("nan")):
+            sos_bad = dsp.design_biquad_sos(FilterType.PEAKING_EQ.value, 1000.0, 1.0, 6.0, bad_fs)
+            np.testing.assert_allclose(sos_bad, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+
+        rproc = dsp.RenderDSPProcessor(48000.0)
+        rcfg = default_render_config()
+        rcfg["parametricEQ"]["filter3"]["gain"] = 6.0
+        rcfg["smartVolume"] = {"enabled": True, "volumeLevel": 0.0, "loudness": "balanced"}
+        rcfg["virtualSurroundState"] = True
+        rproc.update_config(rcfg)
+
+        poison = np.zeros((512, 2), dtype=np.float32)
+        poison[10, 0] = np.nan
+        poison[25, 1] = np.inf
+        poison[40, 0] = -np.inf
+        out_poison = rproc.process(poison)
+        self.assertTrue(np.all(np.isfinite(out_poison)))
+
+        clean = 0.2 * np.ones((512, 2), dtype=np.float32)
+        out_clean = rproc.process(clean)
+        self.assertTrue(np.all(np.isfinite(out_clean)))
+        self.assertGreater(float(np.max(np.abs(out_clean))), 0.01)
+
+        cproc = dsp.CaptureDSPProcessor(48000.0)
+        cproc.update_config(default_capture_config())
+        mic_poison = np.zeros(512, dtype=np.float32)
+        mic_poison[5] = np.nan
+        mic_poison[99] = np.inf
+        self.assertTrue(np.all(np.isfinite(cproc.process(mic_poison))))
+        t = np.arange(512) / 48000.0
+        mic_clean = (0.2 * np.sin(2 * np.pi * 400.0 * t)).astype(np.float32)
+        out_mic_clean = cproc.process(mic_clean)
+        self.assertTrue(np.all(np.isfinite(out_mic_clean)))
+        self.assertGreater(float(np.max(np.abs(out_mic_clean))), 0.01)
+
+    def test_smooth_soft_clip_c1_continuity_no_block_step_jump(self):
+        # Below knee (0.92), passthrough is exact
+        below = np.array([-0.85, -0.2, 0.0, 0.5, 0.91], dtype=np.float64)
+        np.testing.assert_allclose(dsp._smooth_soft_clip(below), below.astype(np.float32), atol=1e-6)
+
+        # Across 0.92 and 0.98, monotonic with no step drop (previously 0.9801 dropped to 0.731!)
+        ramp = np.linspace(0.90, 1.50, 200, dtype=np.float64)
+        clipped = dsp._smooth_soft_clip(ramp)
+        self.assertTrue(np.all(np.diff(clipped) >= -1e-6))
+        self.assertGreater(float(clipped[np.argmin(np.abs(ramp - 0.98))]), 0.96)
+        self.assertLessEqual(float(np.max(np.abs(dsp._smooth_soft_clip(np.array([10.0, -10.0]))))), 1.0)
+
+    def test_capture_dsp_aec_and_arbitrary_block_sizes(self):
+        cfg = default_capture_config()
+        cfg["noiseCancelingState"] = {"enabled": False, "value": 0.0}
+        cfg["noiseReductionState"] = {"enabled": False, "value": 0.0}
+        cfg["noiseGateState"] = {"enabled": False, "value": -80.0}
+        cfg["volumeStabilizerState"] = {"enabled": False, "value": 0.0}
+        cfg["acousticEchoCancelingState"] = True
+
+        proc_aec = dsp.CaptureDSPProcessor(48000.0)
+        proc_aec.update_config(cfg)
+
+        cfg_no_aec = default_capture_config()
+        for k in ("noiseCancelingState", "noiseReductionState", "noiseGateState", "volumeStabilizerState"):
+            cfg_no_aec[k]["enabled"] = False
+        cfg_no_aec["acousticEchoCancelingState"] = False
+        proc_raw = dsp.CaptureDSPProcessor(48000.0)
+        proc_raw.update_config(cfg_no_aec)
+
+        rng = np.random.default_rng(123)
+        burst = (0.35 * rng.normal(0, 1, 1024)).astype(np.float32)
+        echo_tail = (0.08 * burst).astype(np.float32)
+
+        proc_aec.process(burst)
+        proc_raw.process(burst)
+        # Skip the 256-sample (5.3 ms) OLA lookahead flush from the initial burst
+        tail_aec = proc_aec.process(echo_tail)[256:]
+        tail_raw = proc_raw.process(echo_tail)[256:]
+        self.assertLess(float(np.sqrt(np.mean(tail_aec ** 2))), float(np.sqrt(np.mean(tail_raw ** 2))))
+
+        for blk_len in (64, 137, 480, 513, 1024):
+            seg = (0.1 * np.ones(blk_len)).astype(np.float32)
+            res = proc_aec.process(seg)
+            self.assertEqual(len(res), blk_len)
+            self.assertTrue(np.all(np.isfinite(res)))
+
+        proc_aec.reset_state()
+        self.assertIsNone(proc_aec._noise_psd)
+        self.assertIsNone(proc_aec._echo_psd)
 
 
 if __name__ == "__main__":

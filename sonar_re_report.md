@@ -65,7 +65,7 @@ Diekstrak via `rea inspect-managed-members` dan `rea inspect-sqlite-database` pa
 
 ---
 
-## 3. Arsitektur Standalone Linux Native (**OpenSonar v0.1.0**)
+## 3. Arsitektur Standalone Linux Native (**OpenSonar v0.2.1**)
 
 | Lapisan | Implementasi Linux (`.deb`) |
 | --- | --- |
@@ -73,4 +73,4 @@ Diekstrak via `rea inspect-managed-members` dan `rea inspect-sqlite-database` pa
 | **Real-Time DSP Engine** | NumPy (+ SciPy / pure-NumPy DF2T fallback): 10 RBJ biquad filters, STFT spectral noise suppression, envelope follower compressor/gate, binaural ITD/ILD 7.1 spatializer + Schroeder reverb via PortAudio (`sounddevice`) |
 | **OS Audio Routing & Virtual Devices** | Native `pactl` / PipeWire (`pw-cli`): membuat virtual sink (`OpenSonar_Game`, `OpenSonar_Chat`, `OpenSonar_Media`, `OpenSonar_Aux`) & virtual mic (`OpenSonar_Mic`), memindahkan stream aplikasi Drag & Drop (`move-sink-input`), serta ekspor `pipewire` filter-chain |
 | **Desktop UI** | SteelSeries GG Sonar-style PyQt6 desktop UI (`opensonar/ui_qt`) dengan fallback Tkinter (`opensonar/ui_tk`): rail GG, tab horizontal Sonar, Mixer Classic/Streamer, ChatMix, kurva EQ 10-band gradien, radar 7.1, Backup Device Switch, Drag & Drop App Routing, modal 418+ preset, dan studio mikrofon A/B |
-| **Distribusi** | Paket Debian standar `open-sonar_0.1.0_all.deb` (dependensi `python3-pyqt6`) |
+| **Distribusi** | Paket Debian standar `open-sonar_0.2.1_all.deb` (dependensi `python3-pyqt6`) |

@@ -268,7 +268,8 @@ class PulsePeakMeter:
         self.shutdown()
         with self._op_lock:
             self._closed = False
-            self._ctx_failed = False
+            with self._lock:
+                self._ctx_failed = False
         self.start()
 
     def reset_channels(self) -> None:
@@ -431,6 +432,7 @@ class PulsePeakMeter:
             self._streams.clear()
             self._retired_cbs.clear()
             self._ctx_cb = None
+            self._started = False
             with self._lock:
                 self._ctx_ready = False
                 self._ready_streams.clear()

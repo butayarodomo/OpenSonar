@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import queue
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -94,7 +95,12 @@ class OpenSonarApp:
         self.audio.add_device_listener(self._device_listener)
 
         self._save_timer: str | None = None
+        self._meter_timer: str | None = None
+        self._cmd_timer: str | None = None
+        self._cmd_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._ui_visible = True
         self._pending_save_role: str | None = None
+        self._role_preset_counts: dict[str, int] = {}
         self._suppress_ui = False
         self._sample_playing: str | None = None
         self._sample_bypass = False
@@ -104,7 +110,8 @@ class OpenSonarApp:
         self._build_shell()
         self.refresh_all_state()
         self.root.protocol("WM_DELETE_WINDOW", self._handle_close)
-        self.root.after(70, self._poll_meters)
+        self._meter_timer = self.root.after(70, self._poll_meters)
+        self._cmd_timer = self.root.after(100, self._drain_cmd_queue)
 
     # ------------------------------------------------------------------ App Shell (Sidebar + Header + Workspace)
     def _build_shell(self) -> None:
@@ -575,12 +582,42 @@ class OpenSonarApp:
         self.switch_tab(self.active_tab)
 
     def _on_audio_device_event(self, _payload: dict[str, Any]) -> None:
+        if not self._closed:
+            self._cmd_queue.put("devices_changed")
+
+    def request_show(self) -> None:
+        if not self._closed:
+            self._cmd_queue.put("show")
+
+    def request_quit(self) -> None:
+        if not self._closed:
+            self._cmd_queue.put("quit")
+
+    def request_refresh(self) -> None:
+        if not self._closed:
+            self._cmd_queue.put("refresh")
+
+    def _drain_cmd_queue(self) -> None:
+        self._cmd_timer = None
         if self._closed:
             return
-        try:
-            self.root.after(0, self._on_audio_devices_changed)
-        except Exception:
-            pass
+        while True:
+            try:
+                cmd = self._cmd_queue.get_nowait()
+            except queue.Empty:
+                break
+            if cmd == "show":
+                self.show_window()
+            elif cmd == "quit":
+                self.quit_app()
+                return
+            elif cmd == "refresh":
+                self.refresh_devices_and_virtual()
+                self.refresh_sessions()
+            elif cmd == "devices_changed":
+                self._on_audio_devices_changed()
+        if not self._closed:
+            self._cmd_timer = self.root.after(100, self._drain_cmd_queue)
 
     def _on_audio_devices_changed(self) -> None:
         if not self._closed:
@@ -681,35 +718,60 @@ class OpenSonarApp:
 
     def _set_mode(self, mode: str) -> None:
         self.store.set_kv("MODE", mode)
-        self.audio.apply_os_volumes()
+        self.audio.queue_channel_volume({})
         self.render_mixer()
         self.show_toast(f"Switched to {mode.title()} mixer mode")
 
     def _on_chatmix_change(self, bal: float) -> None:
         self.store.set_kv("CHATMIX_BALANCE", f"{bal:.3f}")
-        self.audio.apply_os_volumes()
+        self.audio.queue_channel_volume({})
 
     def _on_classic_fader(self, role: str, vol: float, muted: bool) -> None:
-        prefix = "CLASSIC_MASTER" if role == "master" else f"CLASSIC_{role}"
-        self.store.set_kv(f"{prefix}_VOLUME", f"{clamp(vol, 0.0, 1.0):.3f}")
-        self.store.set_kv(f"{prefix}_MUTE", "true" if muted else "false")
-        self.audio.apply_os_volumes()
+        if role == "master":
+            self.store.set_kv_many({
+                "CLASSIC_MASTER_VOLUME": f"{clamp(vol, 0.0, 1.0):.3f}",
+                "CLASSIC_MASTER_MUTE": "true" if muted else "false",
+            })
+            self.audio.queue_channel_volume({})
+            return
+        linked = self.audio.adjust_linked_render_volumes("classic", role, vol, muted)
+        for other_rk, other_vol in linked.items():
+            if other_rk != role and other_rk in self.classic_faders:
+                other_st = self.classic_faders[other_rk]
+                other_st.sync(other_vol, other_st._muted)
 
     def _on_stream_fader(self, bus: str, role: str, vol: float, muted: bool) -> None:
-        prefix = f"STREAM_{bus}_MASTER" if role == "master" else f"STREAM_{bus}_{role}"
-        self.store.set_kv(f"{prefix}_VOLUME", f"{clamp(vol, 0.0, 1.0):.3f}")
-        self.store.set_kv(f"{prefix}_MUTE", "true" if muted else "false")
-        self.audio.apply_os_volumes()
+        if role == "master":
+            self.store.set_kv_many({
+                f"STREAM_{bus}_MASTER_VOLUME": f"{clamp(vol, 0.0, 1.0):.3f}",
+                f"STREAM_{bus}_MASTER_MUTE": "true" if muted else "false",
+            })
+            self.audio.queue_channel_volume({})
+            return
+        linked = self.audio.adjust_linked_render_volumes("stream", role, vol, muted, bus=bus)
+        for other_rk, other_vol in linked.items():
+            if other_rk != role and (bus, other_rk) in self.stream_faders:
+                other_st = self.stream_faders[(bus, other_rk)]
+                other_st.sync(other_vol, other_st._muted, other_st._enabled)
 
     def _on_stream_enable(self, bus: str, role: str, enabled: bool) -> None:
         self.store.set_kv(f"STREAM_{bus}_{role}_ENABLED", "true" if enabled else "false")
-        self.audio.apply_os_volumes()
+        self.audio.queue_channel_volume({})
 
     def _on_route_app(self, sid: str, _pid: int, name: str, channel: str) -> None:
         ok = self.audio.backend.move_session_to_channel(sid, channel)
         if not ok:
             self.show_toast(f"Activate Virtual Sinks first before moving {name}")
             return
+        if name:
+            routes = self.store.get_json("APP_ROUTES", {})
+            if not isinstance(routes, dict):
+                routes = {}
+            if channel == "unassigned":
+                routes.pop(name, None)
+            else:
+                routes[name] = channel
+            self.store.set_kv("APP_ROUTES", routes)
         for s in self.sessions:
             if str(s.get("id")) == str(sid):
                 s["channel"] = channel
@@ -717,7 +779,7 @@ class OpenSonarApp:
         self.show_toast(f"Moved {name} -> {ROLE_LABELS.get(channel, 'Default Output')}")
 
     def _on_app_volume(self, sid: str, _pid: int, vol: float) -> None:
-        self.audio.backend.set_session_volume(sid, volume=vol)
+        self.audio.queue_session_volume(sid, vol)
 
     def _on_app_mute(self, sid: str, _pid: int, muted: bool) -> None:
         self.audio.backend.set_session_volume(sid, muted=muted)
@@ -732,9 +794,10 @@ class OpenSonarApp:
             ch.destroy()
         cfgs = self.store.list_configs(role)
         favs = [c for c in cfgs if c.get("isFavorite")]
+        active_cfgs = [c for c in cfgs if c["id"] == active_id]
         picks: list[dict[str, Any]] = []
         seen: set[str] = set()
-        for src in (favs, cfgs):
+        for src in (favs, active_cfgs, cfgs):
             for c in src:
                 if c["id"] not in seen:
                     picks.append(c)
@@ -759,18 +822,34 @@ class OpenSonarApp:
                 command=lambda cid=c["id"]: self._activate_preset_id(cid),
             ).pack(side="left", padx=2)
 
+    def _sync_preset_modified_label(self, role: str) -> None:
+        row = self.selected_configs.get(role)
+        if not row:
+            return
+        count = self._role_preset_counts.get(role)
+        if count is None:
+            count = len(self.store.list_configs(role))
+            self._role_preset_counts[role] = count
+        mod_suffix = " *" if row.get("isModified") else ""
+        if role == VirtualAudioDevice.CHAT_CAPTURE.value:
+            self.btn_mic_preset.configure(text=f"Mic Preset: {row['name']}{mod_suffix} ({count}) ▾")
+        elif role == self.active_role:
+            self.btn_chan_preset.configure(text=f"Preset: {row['name']}{mod_suffix}  ({count}) ▾")
+
     def render_channel_view(self) -> None:
         row = self._current_cfg_row()
         data = row["data"]
         role = self.active_role
         col = ROLE_COLORS.get(role, ACCENT)
         all_cfgs = self.store.list_configs(role)
+        self._role_preset_counts[role] = len(all_cfgs)
 
         self._suppress_ui = True
         try:
             self.lbl_chan_badge.configure(text=ROLE_LABELS.get(role, role).upper(), bg=col)
             self.var_chan_en.set(bool(data.get("globalEnableState", True)))
-            self.btn_chan_preset.configure(text=f"Preset: {row['name']}  ({len(all_cfgs)}) ▾")
+            mod_suffix = " *" if row.get("isModified") else ""
+            self.btn_chan_preset.configure(text=f"Preset: {row['name']}{mod_suffix}  ({len(all_cfgs)}) ▾")
             self.btn_chan_fav.configure(text="★" if row.get("isFavorite") else "☆")
             self._render_quick_preset_chips(role, row["id"])
 
@@ -795,10 +874,7 @@ class OpenSonarApp:
             return
         self._pending_save_role = self.active_role
         row = self._current_cfg_row()
-        if self.active_role == VirtualAudioDevice.CHAT_CAPTURE.value:
-            self.audio.capture_dsp.update_config(row["data"])
-        elif self.active_role in self.audio.render_dsps:
-            self.audio.render_dsps[self.active_role].update_config(row["data"])
+        self.audio.sync_role_dsp(self.active_role, row["data"])
 
         if self._save_timer is not None:
             self.root.after_cancel(self._save_timer)
@@ -811,9 +887,11 @@ class OpenSonarApp:
         row = self.selected_configs.get(role)
         if not row:
             return
-        updated = self.store.update_config(row["id"], row["data"])
+        updated = self.store.save_active_config_data(role, row["data"])
         if updated:
-            self.selected_configs[role] = updated
+            row["isModified"] = bool(updated.get("isModified", False))
+            row["updatedAt"] = updated.get("updatedAt", row.get("updatedAt"))
+            self._sync_preset_modified_label(role)
 
     def _set_cfg_val(self, key: str, val: float) -> None:
         if self._suppress_ui:
@@ -856,10 +934,12 @@ class OpenSonarApp:
         row = self.selected_configs[VirtualAudioDevice.CHAT_CAPTURE.value]
         data = row["data"]
         all_cfgs = self.store.list_configs(VirtualAudioDevice.CHAT_CAPTURE.value)
+        self._role_preset_counts[VirtualAudioDevice.CHAT_CAPTURE.value] = len(all_cfgs)
         self._suppress_ui = True
         try:
             self.var_mic_en.set(bool(data.get("globalEnableState", True)))
-            self.btn_mic_preset.configure(text=f"Mic Preset: {row['name']} ({len(all_cfgs)}) ▾")
+            mod_suffix = " *" if row.get("isModified") else ""
+            self.btn_mic_preset.configure(text=f"Mic Preset: {row['name']}{mod_suffix} ({len(all_cfgs)}) ▾")
             for mkey, (var, sl) in self._mic_controls.items():
                 st = data.get(mkey, {})
                 var.set(bool(st.get("enabled", False)))
@@ -892,24 +972,53 @@ class OpenSonarApp:
         self.selected_configs[VirtualAudioDevice.CHAT_CAPTURE.value]["data"]["acousticEchoCancelingState"] = bool(self.var_aec.get())
         self._schedule_config_save()
 
+    def _sync_mic_studio_buttons(self) -> None:
+        self.btn_mic_rec.configure(
+            text="1. Stop Recording" if self.audio._mic_recording else "1. Record 6s Sample"
+        )
+        self.btn_mic_play.configure(
+            text="2. Stop Playback Loop" if self.audio._mic_playback_active else "2. Play Recording Loop"
+        )
+        self.btn_mic_mon.configure(
+            text="Live Sidetone Monitor: ON" if self.audio._mic_monitoring else "Live Sidetone Monitor: OFF"
+        )
+
     def _toggle_mic_monitor(self) -> None:
         if self.audio._mic_monitoring:
             self.audio.stop_mic_test()
-            self.btn_mic_mon.configure(text="Live Sidetone Monitor: OFF")
         else:
             res = self.audio.set_mic_monitoring(True)
-            if res.get("monitoring"):
-                self.btn_mic_mon.configure(text="Live Sidetone Monitor: ON")
-            else:
+            if not res.get("monitoring"):
                 self.show_toast(res.get("error") or "Mic monitor unavailable")
+        self._sync_mic_studio_buttons()
 
     def _toggle_mic_record(self) -> None:
+        if self.audio._mic_recording:
+            res = self.audio.stop_mic_record_only()
+            self._sync_mic_studio_buttons()
+            self.show_toast(
+                f"Recorded {res.get('durationSec', 0)}s sample — click Play Recording Loop"
+                if res.get("hasRecording")
+                else "Stopped microphone recording"
+            )
+            return
         res = self.audio.start_mic_record(6.0)
+        self._sync_mic_studio_buttons()
         self.show_toast("Recording 6s microphone sample..." if res.get("recording") else (res.get("error") or "Mic record failed"))
 
     def _play_mic_recording(self) -> None:
+        if self.audio._mic_playback_active:
+            self.audio.stop_mic_test()
+            self._sync_mic_studio_buttons()
+            self.show_toast("Stopped microphone loop")
+            return
         res = self.audio.stop_mic_record_and_play(bypass=self._mic_rec_bypass)
-        self.show_toast(f"Playing {res.get('durationSec', 0)}s loop" if res.get("playing") else "Record a sample first")
+        self._sync_mic_studio_buttons()
+        self.show_toast(
+            f"Playing {res.get('durationSec', 0)}s loop"
+            if res.get("playing")
+            else (res.get("error") or "Record a sample first")
+        )
 
     def _toggle_mic_bypass(self) -> None:
         self._mic_rec_bypass = not self._mic_rec_bypass
@@ -919,35 +1028,64 @@ class OpenSonarApp:
     # ------------------------------------------------------------------ Presets & Export
     def _activate_preset_id(self, cid: str) -> None:
         role = self.active_role
+        if self._save_timer is not None:
+            self.root.after_cancel(self._save_timer)
+            self._save_timer = None
+            if self._pending_save_role and self._pending_save_role != role:
+                self._flush_config_save()
+            else:
+                self._pending_save_role = None
         row = self.store.select_config(cid)
         if row:
-            self.selected_configs[role] = row
+            target_role = row["vad"]
+            self.selected_configs[target_role] = row
             self.audio.sync_dsps_from_store()
-            if role == VirtualAudioDevice.CHAT_CAPTURE.value:
+            if target_role == VirtualAudioDevice.CHAT_CAPTURE.value:
                 self.render_mic_view()
-            else:
+            elif target_role == self.active_role:
                 self.render_channel_view()
             self.show_toast(f"Preset applied: {row['name']}")
 
     def _open_preset_modal(self) -> None:
+        if self._save_timer is not None:
+            self.root.after_cancel(self._save_timer)
+            self._flush_config_save()
         role = self.active_role
         configs = self.store.list_configs(role)
-        sel_id = self.selected_configs[role]["id"]
+        sel_row = self.selected_configs[role]
+        sel_id = sel_row["id"]
+        sel_mod = bool(sel_row.get("isModified", False))
 
         def _on_fav(cid: str) -> None:
             cur = next((c for c in self.store.list_configs(role) if c["id"] == cid), None)
             if cur:
                 self.store.set_favorite(cid, not bool(cur.get("isFavorite")))
-                dlg.update_configs(self.store.list_configs(role), self.selected_configs[role]["id"])
-                if role != VirtualAudioDevice.CHAT_CAPTURE.value:
-                    self.selected_configs[role] = self.store.get_selected_configs()[role]
+                self.selected_configs = self.store.get_selected_configs()
+                cur_sel = self.selected_configs[role]
+                dlg.update_configs(
+                    self.store.list_configs(role),
+                    cur_sel["id"],
+                    selected_modified=bool(cur_sel.get("isModified", False)),
+                )
+                if role == VirtualAudioDevice.CHAT_CAPTURE.value:
+                    self.render_mic_view()
+                else:
                     self.render_channel_view()
 
         def _on_del(cid: str) -> None:
             if self.store.delete_config(cid):
                 self.selected_configs = self.store.get_selected_configs()
                 self.audio.sync_dsps_from_store()
-                dlg.update_configs(self.store.list_configs(role), self.selected_configs[role]["id"])
+                if role == VirtualAudioDevice.CHAT_CAPTURE.value:
+                    self.render_mic_view()
+                else:
+                    self.render_channel_view()
+                cur_sel = self.selected_configs[role]
+                dlg.update_configs(
+                    self.store.list_configs(role),
+                    cur_sel["id"],
+                    selected_modified=bool(cur_sel.get("isModified", False)),
+                )
                 self.show_toast("Deleted custom preset")
 
         dlg = PresetModalDialog(
@@ -955,16 +1093,24 @@ class OpenSonarApp:
             on_select=self._activate_preset_id,
             on_toggle_fav=_on_fav,
             on_delete=_on_del,
+            selected_modified=sel_mod,
         )
 
     def _toggle_current_favorite(self) -> None:
+        if self._save_timer is not None:
+            self.root.after_cancel(self._save_timer)
+            self._flush_config_save()
         row = self._current_cfg_row()
         upd = self.store.set_favorite(row["id"], not bool(row.get("isFavorite")))
         if upd:
-            self.selected_configs[self.active_role] = upd
+            row["isFavorite"] = bool(upd.get("isFavorite"))
+            row["favoritePosition"] = int(upd.get("favoritePosition", -1))
             self.render_channel_view()
 
     def _save_preset_copy(self) -> None:
+        if self._save_timer is not None:
+            self.root.after_cancel(self._save_timer)
+            self._flush_config_save()
         row = self._current_cfg_row()
         name = ask_dark_string(self.root, "Save Custom Preset", "Preset name:", f"{row['name']} (Custom)")
         if not name:
@@ -979,6 +1125,9 @@ class OpenSonarApp:
         self.show_toast(f"Saved preset: {created['name']}")
 
     def _export_preset(self) -> None:
+        if self._save_timer is not None:
+            self.root.after_cancel(self._save_timer)
+            self._flush_config_save()
         row = self._current_cfg_row()
         path = filedialog.asksaveasfilename(
             parent=self.root, defaultextension=".json", initialfile=f"{row['name']}.json",
@@ -989,6 +1138,9 @@ class OpenSonarApp:
             self.show_toast(f"Exported -> {Path(path).name}")
 
     def _import_preset(self) -> None:
+        if self._save_timer is not None:
+            self.root.after_cancel(self._save_timer)
+            self._flush_config_save()
         path = filedialog.askopenfilename(parent=self.root, filetypes=[("JSON files", "*.json")])
         if not path:
             return
@@ -1036,7 +1188,7 @@ class OpenSonarApp:
                 self.show_toast(f"Stream output set: {label}")
 
     def _set_os_default_output(self) -> None:
-        did = self.store.get_kv("SELECTED_OUTPUT_DEVICE", "")
+        did = self.store.get_kv("SELECTED_OUTPUT_DEVICE", "") or (self.audio._default_physical_device("render") or "")
         if not did:
             self.show_toast("Select a playback device first")
             return
@@ -1081,7 +1233,8 @@ class OpenSonarApp:
             self._latest_meters = payload
 
     def _poll_meters(self) -> None:
-        if self._closed:
+        self._meter_timer = None
+        if self._closed or not self._ui_visible:
             return
         with self._meter_lock:
             pkt = dict(self._latest_meters) if self._latest_meters else None
@@ -1090,10 +1243,15 @@ class OpenSonarApp:
             meters = pkt.get("meters", {})
             for rk, fader in self.classic_faders.items():
                 fader.set_meter(float(meters.get(rk, 0.0)))
+            for (_bus, rk), fader in self.stream_faders.items():
+                fader.set_meter(float(meters.get(rk, 0.0)))
             if self.active_tab == "chatCapture":
+                self._sync_mic_studio_buttons()
                 self._draw_bar(self.cnv_mic_raw, float(meters.get("chatCapture", 0.0)), ACCENT)
                 self._draw_bar(self.cnv_mic_proc, float(meters.get("micProcessed", 0.0)), OK)
-        self.root.after(70, self._poll_meters)
+        elif self.active_tab == "chatCapture":
+            self._sync_mic_studio_buttons()
+        self._meter_timer = self.root.after(70, self._poll_meters)
 
     @staticmethod
     def _draw_bar(canvas: tk.Canvas, val: float, color: str) -> None:
@@ -1106,16 +1264,28 @@ class OpenSonarApp:
         self.lbl_toast.configure(text=msg)
 
     def hide_to_background(self) -> None:
+        self._ui_visible = False
+        if self._meter_timer is not None:
+            try:
+                self.root.after_cancel(self._meter_timer)
+            except Exception:
+                pass
+            self._meter_timer = None
         try:
             self.root.withdraw()
         except Exception:
             pass
 
     def show_window(self) -> None:
+        if self._closed:
+            return
+        self._ui_visible = True
         try:
             self.root.deiconify()
             self.root.lift()
             self.root.focus_force()
+            if self._meter_timer is None:
+                self._meter_timer = self.root.after(70, self._poll_meters)
         except Exception:
             pass
 
@@ -1134,8 +1304,17 @@ class OpenSonarApp:
             return
         self._closed = True
         self._force_quit = True
+        self._ui_visible = False
         self.audio.remove_meter_listener(self._meter_listener)
         self.audio.remove_device_listener(self._device_listener)
+        for tid_attr in ("_meter_timer", "_cmd_timer"):
+            tid = getattr(self, tid_attr, None)
+            if tid is not None:
+                try:
+                    self.root.after_cancel(tid)
+                except Exception:
+                    pass
+                setattr(self, tid_attr, None)
         if self._save_timer is not None:
             try:
                 self.root.after_cancel(self._save_timer)

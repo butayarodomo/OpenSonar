@@ -27,7 +27,30 @@ except Exception:
     _scipy_signal = None
     _HAS_SCIPY = False
 
-from .models import FilterType, LOUDNESS_TARGET_DB, FormFactor, clamp
+from .models import FilterType, LOUDNESS_TARGET_DB, FormFactor, clamp, safe_float
+
+
+def _sanitize_audio(arr: np.ndarray) -> np.ndarray:
+    """Replace any NaN/Inf samples in-place or via copy so stateful IIR filters never poison."""
+    if arr.size and not np.all(np.isfinite(arr)):
+        return np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+    return arr
+
+
+def _smooth_soft_clip(x: np.ndarray, knee: float = 0.92) -> np.ndarray:
+    """C1-continuous soft-knee limiter: bit-exact linear below knee, smooth tanh asymptote to +-1.0."""
+    x = _sanitize_audio(x)
+    if x.size == 0:
+        return x.astype(np.float32)
+    abs_x = np.abs(x)
+    if float(np.max(abs_x)) <= knee:
+        return x.astype(np.float32)
+    headroom = max(1e-4, 1.0 - knee)
+    out = x.copy()
+    mask = abs_x > knee
+    over = out[mask]
+    out[mask] = np.sign(over) * (knee + headroom * np.tanh((np.abs(over) - knee) / headroom))
+    return np.clip(out, -1.0, 1.0).astype(np.float32)
 
 
 def design_biquad_sos(
@@ -35,16 +58,19 @@ def design_biquad_sos(
 ) -> np.ndarray:
     """Compute a normalized second-order section [b0, b1, b2, 1, a1, a2] using RBJ cookbook."""
     identity = np.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float64)
-    if ftype == FilterType.BYPASS.value or fs <= 0:
+    fs_val = safe_float(fs, 0.0)
+    if ftype == FilterType.BYPASS.value or fs_val <= 0.0:
         return identity
 
-    freq = clamp(freq, 10.0, fs * 0.495)
-    q = clamp(q, 0.05, 25.0)
-    w0 = 2.0 * math.pi * freq / fs
+    nyquist_guard = max(10.0, fs_val * 0.495)
+    freq = clamp(freq, 10.0, nyquist_guard, default=min(1000.0, nyquist_guard))
+    q = clamp(q, 0.05, 25.0, default=0.707)
+    gain_db = clamp(gain_db, -24.0, 24.0, default=0.0)
+    w0 = 2.0 * math.pi * freq / fs_val
     cos_w0 = math.cos(w0)
     sin_w0 = math.sin(w0)
     alpha = sin_w0 / (2.0 * q)
-    a_amp = 10.0 ** (clamp(gain_db, -24.0, 24.0) / 40.0)
+    a_amp = 10.0 ** (gain_db / 40.0)
 
     if ftype == FilterType.LOW_PASS.value:
         b0 = (1.0 - cos_w0) * 0.5
@@ -120,9 +146,12 @@ def design_biquad_sos(
     else:
         return identity
 
-    if abs(a0) < 1e-12:
+    if not math.isfinite(a0) or abs(a0) < 1e-12:
         return identity
-    return np.array([b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0], dtype=np.float64)
+    sos = np.array([b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0], dtype=np.float64)
+    if not np.all(np.isfinite(sos)):
+        return identity
+    return sos
 
 
 def build_channel_sos(config: dict[str, Any], fs: float, is_capture: bool = False) -> np.ndarray:
@@ -338,8 +367,8 @@ class RenderDSPProcessor:
     """Stateful real-time stereo DSP processor for Game, ChatRender, Media, Aux."""
 
     def __init__(self, sample_rate: float = 48000.0) -> None:
-        self.fs = float(sample_rate)
-        self._lock = threading.Lock()
+        self.fs = max(8000.0, safe_float(sample_rate, 48000.0))
+        self._lock = threading.RLock()
         self._config: dict[str, Any] = {}
         self._sos = np.zeros((0, 6), dtype=np.float64)
         self._zi = np.zeros((0, 2, 2), dtype=np.float64)
@@ -380,80 +409,82 @@ class RenderDSPProcessor:
             self._sos = sos
 
     def process(self, audio: np.ndarray, gain_scale: float = 1.0) -> np.ndarray:
-        if audio.ndim == 1:
-            x = np.column_stack([audio, audio]).astype(np.float64)
-        elif audio.shape[1] >= 8:
-            # 7.1 surround input: [FL, FR, C, LFE, RL, RR, SL, SR]
-            with self._lock:
-                cfg_peek = self._config
-            x = self._downmix_or_spatialize_71(audio[:, :8].astype(np.float64), cfg_peek)
-        else:
-            x = audio[:, :2].astype(np.float64, copy=True)
-
+        gain = clamp(gain_scale, 0.0, 4.0, default=1.0)
+        raw_in = _sanitize_audio(np.asarray(audio))
         with self._lock:
             cfg = self._config
+            if raw_in.ndim == 1:
+                x = np.column_stack([raw_in, raw_in]).astype(np.float64)
+            elif raw_in.shape[1] >= 8:
+                # 7.1 surround input: [FL, FR, C, LFE, RL, RR, SL, SR]
+                x = self._downmix_or_spatialize_71(raw_in[:, :8].astype(np.float64), cfg)
+            elif raw_in.shape[1] == 1:
+                x = np.column_stack([raw_in[:, 0], raw_in[:, 0]]).astype(np.float64)
+            else:
+                x = raw_in[:, :2].astype(np.float64, copy=True)
+
+            if not cfg or not cfg.get("globalEnableState", True):
+                return _smooth_soft_clip(x * gain)
+
             sos = self._sos
             zi = self._zi
 
-        if not cfg or not cfg.get("globalEnableState", True):
-            return np.clip(x * gain_scale, -1.0, 1.0).astype(np.float32)
+            # 1. Cascaded 10-band Parametric EQ + Tone Enhancers (Bass/Voice Clarity/Treble)
+            if sos.shape[0] > 0:
+                x, new_zi = _apply_sos_df2t(sos, x, zi)
+                if np.all(np.isfinite(new_zi)) and np.all(np.isfinite(x)):
+                    if self._zi.shape == new_zi.shape:
+                        self._zi = new_zi
+                else:
+                    self._zi.fill(0.0)
+                    x = _sanitize_audio(x)
 
-        # 1. Cascaded 10-band Parametric EQ + Tone Enhancers (Bass/Voice Clarity/Treble)
-        if sos.shape[0] > 0:
-            x, new_zi = _apply_sos_df2t(sos, x, zi)
-            with self._lock:
-                if self._zi.shape == new_zi.shape:
-                    self._zi = new_zi
+            # 2. Smart Volume (AGC + Soft/Balanced/Extreme target loudness compression + Trim)
+            sv = cfg.get("smartVolume", {})
+            if sv.get("enabled") and x.shape[0] > 0:
+                n_frames = x.shape[0]
+                dt = n_frames / max(self.fs, 1.0)
+                loud = sv.get("loudness", "balanced")
+                target_db = LOUDNESS_TARGET_DB.get(loud, -18.0)
+                target_rms = 10.0 ** (target_db / 20.0)
+                block_rms = float(np.sqrt(np.mean(x * x) + 1e-12))
 
-        # 2. Smart Volume (AGC + Soft/Balanced/Extreme target loudness compression + Trim)
-        sv = cfg.get("smartVolume", {})
-        if sv.get("enabled"):
-            n_frames = x.shape[0]
-            dt = n_frames / max(self.fs, 1.0)
-            loud = sv.get("loudness", "balanced")
-            target_db = LOUDNESS_TARGET_DB.get(loud, -18.0)
-            target_rms = 10.0 ** (target_db / 20.0)
-            block_rms = float(np.sqrt(np.mean(x * x) + 1e-12))
+                att_a = 1.0 - math.exp(-dt / 0.030)
+                rel_a = 1.0 - math.exp(-dt / 0.350)
+                alpha = att_a if block_rms > self._env_rms else rel_a
+                self._env_rms = (1.0 - alpha) * self._env_rms + alpha * block_rms
 
-            att_a = 1.0 - math.exp(-dt / 0.030)
-            rel_a = 1.0 - math.exp(-dt / 0.350)
-            alpha = att_a if block_rms > self._env_rms else rel_a
-            self._env_rms = (1.0 - alpha) * self._env_rms + alpha * block_rms
+                trim_gain = 10.0 ** (clamp(sv.get("volumeLevel", 0.0), -12.0, 12.0, default=0.0) / 20.0)
+                if block_rms < 0.0015:
+                    # Relax gently toward unity in silence so noise isn't blasted when audio resumes
+                    target_sv = trim_gain
+                else:
+                    agc = clamp(target_rms / max(self._env_rms, 1e-4), 0.25, 4.0, default=1.0)
+                    target_sv = agc * trim_gain
 
-            trim_gain = 10.0 ** (float(sv.get("volumeLevel", 0.0)) / 20.0)
-            if block_rms < 0.0015:
-                # Relax gently toward unity in silence so noise isn't blasted when audio resumes
-                target_sv = trim_gain
+                g_alpha = 1.0 - math.exp(-dt / 0.045)
+                prev_g = self._sv_gain
+                next_g = (1.0 - g_alpha) * prev_g + g_alpha * target_sv
+                self._sv_gain = next_g
+                ramp = np.linspace(prev_g, next_g, n_frames, dtype=np.float64)[:, None]
+                x *= ramp
             else:
-                agc = clamp(target_rms / max(self._env_rms, 1e-4), 0.25, 4.0)
-                target_sv = agc * trim_gain
+                self._sv_gain = 1.0
 
-            g_alpha = 1.0 - math.exp(-dt / 0.045)
-            prev_g = self._sv_gain
-            next_g = (1.0 - g_alpha) * prev_g + g_alpha * target_sv
-            self._sv_gain = next_g
-            ramp = np.linspace(prev_g, next_g, n_frames, dtype=np.float64)[:, None]
-            x *= ramp
-        else:
-            self._sv_gain = 1.0
+            # 3. Output Gain (General Gain in dB, post-Smart-Volume so Output Gain always takes effect)
+            gen_db = clamp(cfg.get("generalGain", 0.0), -24.0, 24.0, default=0.0)
+            if abs(gen_db) > 1e-3:
+                x *= 10.0 ** (gen_db / 20.0)
 
-        # 3. Output Gain (General Gain in dB, post-Smart-Volume so Output Gain always takes effect)
-        gen_db = float(cfg.get("generalGain", 0.0))
-        if abs(gen_db) > 1e-3:
-            x *= 10.0 ** (gen_db / 20.0)
+            # 4. Virtual Surround 7.1 Spatializer + Schroeder Reverb
+            if cfg.get("virtualSurroundState"):
+                rev_db = clamp(cfg.get("reverbGainDB", -6.0), -24.0, 0.0, default=-6.0)
+                if raw_in.ndim == 2 and raw_in.shape[1] >= 8:
+                    x = self._reverb.process(x, rev_db)
+                else:
+                    x = self._apply_virtual_surround(x, cfg)
 
-        # 4. Virtual Surround 7.1 Spatializer + Schroeder Reverb
-        if cfg.get("virtualSurroundState"):
-            if audio.ndim == 2 and audio.shape[1] >= 8:
-                x = self._reverb.process(x, float(cfg.get("reverbGainDB", -6.0)))
-            else:
-                x = self._apply_virtual_surround(x, cfg)
-
-        x *= gain_scale
-        peak = float(np.max(np.abs(x))) if x.size else 0.0
-        if peak > 0.98:
-            return np.tanh(x * 0.95).astype(np.float32)
-        return x.astype(np.float32)
+            return _smooth_soft_clip(x * gain)
 
     def _downmix_or_spatialize_71(self, ch8: np.ndarray, cfg: dict[str, Any]) -> np.ndarray:
         """Convert 7.1 surround [FL, FR, C, LFE, RL, RR, SL, SR] into stereo or binaural stereo."""
@@ -575,18 +606,40 @@ class RenderDSPProcessor:
 
 
 class CaptureDSPProcessor:
-    """Stateful real-time microphone DSP: Spectral Denoise, Impact De-click, Gate, AGC, EQ."""
+    """Stateful real-time microphone DSP: Spectral Denoise, Impact De-click, AEC, Gate, AGC, EQ."""
+
+    _OLA_N = 256
+    _OLA_HOP = 128
 
     def __init__(self, sample_rate: float = 48000.0) -> None:
-        self.fs = float(sample_rate)
-        self._lock = threading.Lock()
+        self.fs = max(8000.0, safe_float(sample_rate, 48000.0))
+        self._lock = threading.RLock()
         self._config: dict[str, Any] = {}
         self._sos = np.zeros((0, 6), dtype=np.float64)
         self._zi = np.zeros((0, 2, 1), dtype=np.float64)
         self._noise_psd: np.ndarray | None = None
+        self._echo_psd: np.ndarray | None = None
+        self._prev_frame_pwr: np.ndarray | None = None
+        self._ola_win = np.sin(np.pi * (np.arange(self._OLA_N, dtype=np.float64) + 0.5) / self._OLA_N)
+        self._ola_in = np.zeros(self._OLA_HOP, dtype=np.float64)
+        self._ola_out = np.zeros(self._OLA_HOP, dtype=np.float64)
+        self._ola_overlap = np.zeros(self._OLA_HOP, dtype=np.float64)
         self._gate_gain = 1.0
         self._agc_gain = 1.0
         self._prev_rms = 0.01
+
+    def reset_state(self) -> None:
+        with self._lock:
+            self._zi.fill(0.0)
+            self._noise_psd = None
+            self._echo_psd = None
+            self._prev_frame_pwr = None
+            self._ola_in = np.zeros(self._OLA_HOP, dtype=np.float64)
+            self._ola_out = np.zeros(self._OLA_HOP, dtype=np.float64)
+            self._ola_overlap.fill(0.0)
+            self._gate_gain = 1.0
+            self._agc_gain = 1.0
+            self._prev_rms = 0.01
 
     def update_config(self, config: dict[str, Any]) -> None:
         cfg_copy = copy.deepcopy(config)
@@ -598,99 +651,128 @@ class CaptureDSPProcessor:
             self._sos = sos
 
     def process(self, mono_or_stereo: np.ndarray, gain_scale: float = 1.0) -> np.ndarray:
-        if mono_or_stereo.ndim > 1:
-            x = np.mean(mono_or_stereo, axis=1).astype(np.float64)
+        gain = clamp(gain_scale, 0.0, 4.0, default=1.0)
+        raw_in = _sanitize_audio(np.asarray(mono_or_stereo))
+        if raw_in.ndim > 1:
+            x = np.mean(raw_in, axis=1).astype(np.float64)
         else:
-            x = mono_or_stereo.astype(np.float64, copy=True)
+            x = raw_in.astype(np.float64, copy=True)
+
+        if x.size == 0:
+            return np.zeros(0, dtype=np.float32)
 
         with self._lock:
             cfg = self._config
+            if not cfg or not cfg.get("globalEnableState", True):
+                return _smooth_soft_clip(x * gain)
+
             sos = self._sos
             zi = self._zi
 
-        if not cfg or not cfg.get("globalEnableState", True):
-            return np.clip(x * gain_scale, -1.0, 1.0).astype(np.float32)
+            # 1. Parametric EQ (incl. HighPass rumble removal)
+            if sos.shape[0] > 0:
+                x2d, new_zi = _apply_sos_df2t(sos, x[:, None], zi)
+                if np.all(np.isfinite(new_zi)) and np.all(np.isfinite(x2d)):
+                    x = x2d[:, 0]
+                    if self._zi.shape == new_zi.shape:
+                        self._zi = new_zi
+                else:
+                    self._zi.fill(0.0)
+                    x = _sanitize_audio(x2d[:, 0])
 
-        # 1. Parametric EQ (incl. HighPass rumble removal)
-        if sos.shape[0] > 0:
-            x2d, new_zi = _apply_sos_df2t(sos, x[:, None], zi)
-            x = x2d[:, 0]
-            with self._lock:
-                if self._zi.shape == new_zi.shape:
-                    self._zi = new_zi
+            # 2. Impact Noise Reduction (transient spike limiter for keyboard/mouse clicks)
+            imp = cfg.get("impactNoiseReductionState", {})
+            if imp.get("enabled"):
+                strength = clamp(imp.get("value", 0.5), 0.0, 1.0, default=0.5)
+                med = float(np.median(np.abs(x)) + 1e-4)
+                ceil = med * (8.0 - 5.0 * strength)
+                x = np.clip(x, -ceil, ceil)
 
-        # 2. Impact Noise Reduction (transient spike limiter for keyboard/mouse clicks)
-        imp = cfg.get("impactNoiseReductionState", {})
-        if imp.get("enabled"):
-            strength = clamp(imp.get("value", 0.5), 0.0, 1.0)
-            med = float(np.median(np.abs(x)) + 1e-4)
-            ceil = med * (8.0 - 5.0 * strength)
-            x = np.clip(x, -ceil, ceil)
+            # 3. ClearCast-style Spectral Noise Cancellation, Hum Reduction & Acoustic Echo Suppression
+            nc = cfg.get("noiseCancelingState", {})
+            nr = cfg.get("noiseReductionState", {})
+            aec_on = bool(cfg.get("acousticEchoCancelingState", False))
+            denoise_mix = 0.0
+            if nc.get("enabled"):
+                denoise_mix = max(denoise_mix, clamp(nc.get("value", 0.85), 0.0, 1.0, default=0.85))
+            if nr.get("enabled"):
+                denoise_mix = max(denoise_mix, clamp(nr.get("value", 0.4), 0.0, 1.0, default=0.4) * 0.8)
+            if (denoise_mix > 0.01 or aec_on) and len(x) > 0:
+                x = self._spectral_wiener_denoise(x, denoise_mix, echo_cancel=aec_on)
 
-        # 3. ClearCast-style Spectral Noise Cancellation + Background Noise Reduction
-        nc = cfg.get("noiseCancelingState", {})
-        nr = cfg.get("noiseReductionState", {})
-        denoise_mix = 0.0
-        if nc.get("enabled"):
-            denoise_mix = max(denoise_mix, clamp(nc.get("value", 0.85), 0.0, 1.0))
-        if nr.get("enabled"):
-            denoise_mix = max(denoise_mix, clamp(nr.get("value", 0.4), 0.0, 1.0) * 0.8)
-        if denoise_mix > 0.01 and len(x) >= 64:
-            x = self._spectral_wiener_denoise(x, denoise_mix)
+            # 4. Noise Gate (Manual threshold or Auto noise floor offset)
+            ng = cfg.get("noiseGateState", {})
+            ang = cfg.get("automaticNoiseGateState", {})
+            rms = float(np.sqrt(np.mean(x * x) + 1e-12))
+            rms_db = 20.0 * math.log10(max(rms, 1e-6))
+            if ng.get("enabled") or ang.get("enabled"):
+                thresh_db = clamp(ng.get("value", -55.0), -85.0, -5.0, default=-55.0)
+                if ang.get("enabled"):
+                    noise_floor_db = 20.0 * math.log10(max(self._prev_rms, 1e-6))
+                    offset = clamp(ang.get("value", 0.0), -12.0, 12.0, default=0.0)
+                    thresh_db = clamp(noise_floor_db + 6.0 + offset, -75.0, -15.0, default=-55.0)
+                target_gate = 1.0 if rms_db >= thresh_db else 0.04
+                alpha = 0.35 if target_gate > self._gate_gain else 0.08
+                self._gate_gain = (1.0 - alpha) * self._gate_gain + alpha * target_gate
+                x *= self._gate_gain
+            self._prev_rms = 0.96 * self._prev_rms + 0.04 * min(rms, self._prev_rms * 2.5 + 1e-4)
 
-        # 4. Noise Gate (Manual threshold or Auto noise floor offset)
-        ng = cfg.get("noiseGateState", {})
-        ang = cfg.get("automaticNoiseGateState", {})
-        rms = float(np.sqrt(np.mean(x * x) + 1e-12))
-        rms_db = 20.0 * math.log10(max(rms, 1e-6))
-        if ng.get("enabled") or ang.get("enabled"):
-            thresh_db = float(ng.get("value", -55.0))
-            if ang.get("enabled"):
-                noise_floor_db = 20.0 * math.log10(max(self._prev_rms, 1e-6))
-                thresh_db = clamp(noise_floor_db + 6.0 + float(ang.get("value", 0.0)), -75.0, -15.0)
-            target_gate = 1.0 if rms_db >= thresh_db else 0.04
-            alpha = 0.35 if target_gate > self._gate_gain else 0.08
-            self._gate_gain = (1.0 - alpha) * self._gate_gain + alpha * target_gate
-            x *= self._gate_gain
-        self._prev_rms = 0.96 * self._prev_rms + 0.04 * min(rms, self._prev_rms * 2.5 + 1e-4)
+            # 5. Volume Stabilizer (Compressor / AGC)
+            vs = cfg.get("volumeStabilizerState", {})
+            if vs.get("enabled"):
+                amt = clamp(vs.get("value", 0.35), 0.0, 1.0, default=0.35)
+                target_rms = 0.14
+                cur = float(np.sqrt(np.mean(x * x) + 1e-12))
+                if cur > 0.004:
+                    raw_gain = clamp(target_rms / cur, 0.35, 3.0, default=1.0)
+                    blended = 1.0 + amt * (raw_gain - 1.0)
+                    self._agc_gain = 0.9 * self._agc_gain + 0.1 * blended
+                x *= self._agc_gain
 
-        # 5. Volume Stabilizer (Compressor / AGC)
-        vs = cfg.get("volumeStabilizerState", {})
-        if vs.get("enabled"):
-            amt = clamp(vs.get("value", 0.35), 0.0, 1.0)
-            target_rms = 0.14
-            cur = float(np.sqrt(np.mean(x * x) + 1e-12))
-            if cur > 0.004:
-                raw_gain = clamp(target_rms / cur, 0.35, 3.0)
-                blended = 1.0 + amt * (raw_gain - 1.0)
-                self._agc_gain = 0.9 * self._agc_gain + 0.1 * blended
-            x *= self._agc_gain
+            return _smooth_soft_clip(x * gain)
 
-        x *= gain_scale
-        return np.clip(x, -1.0, 1.0).astype(np.float32)
+    def _spectral_wiener_denoise(self, x: np.ndarray, strength: float, echo_cancel: bool = False) -> np.ndarray:
+        """Click-free 50% overlap-add Wiener spectral denoise & late-reverberation echo suppression."""
+        n_req = len(x)
+        n_win = self._OLA_N
+        hop = self._OLA_HOP
+        self._ola_in = np.concatenate([self._ola_in, x])
+        produced: list[np.ndarray] = []
 
-    def _spectral_wiener_denoise(self, x: np.ndarray, strength: float) -> np.ndarray:
-        """Real-time Wiener spectral subtraction with adaptive minimum-statistics noise floor."""
-        spec = np.fft.rfft(x)
-        mag = np.abs(spec)
-        pwr = mag * mag
+        while len(self._ola_in) >= n_win:
+            frame = self._ola_in[:n_win] * self._ola_win
+            self._ola_in = self._ola_in[hop:]
+            spec = np.fft.rfft(frame)
+            pwr = np.real(spec * np.conj(spec))
 
-        if self._noise_psd is None:
-            self._noise_psd = pwr * 0.5
-        else:
-            if self._noise_psd.shape != pwr.shape:
-                self._noise_psd = np.interp(
-                    np.linspace(0.0, 1.0, pwr.shape[0]),
-                    np.linspace(0.0, 1.0, self._noise_psd.shape[0]),
-                    self._noise_psd,
-                )
-            # Track slower upwards, faster downwards (minimum tracking)
-            up = pwr > self._noise_psd
-            rate = np.where(up, 0.015, 0.12)
-            self._noise_psd = (1.0 - rate) * self._noise_psd + rate * pwr
+            if self._noise_psd is None or self._noise_psd.shape != pwr.shape:
+                self._noise_psd = pwr * 0.5
+            else:
+                up = pwr > self._noise_psd
+                rate = np.where(up, 0.015, 0.12)
+                self._noise_psd = (1.0 - rate) * self._noise_psd + rate * pwr
 
-        snr_post = pwr / np.maximum(self._noise_psd * (1.2 + 2.0 * strength), 1e-12)
-        wiener_gain = np.maximum(1.0 - (1.0 / np.maximum(snr_post, 1.0)), 0.08)
-        final_gain = (1.0 - strength) + strength * wiener_gain
-        cleaned = np.fft.irfft(spec * final_gain, n=len(x))
-        return 0.85 * cleaned + 0.15 * x * float(np.mean(final_gain))
+            total_interf = self._noise_psd * (1.2 + 2.0 * strength) if strength > 0.01 else np.zeros_like(pwr)
+            if echo_cancel:
+                if self._echo_psd is None or self._echo_psd.shape != pwr.shape:
+                    self._echo_psd = np.zeros_like(pwr)
+                elif self._prev_frame_pwr is not None and self._prev_frame_pwr.shape == pwr.shape:
+                    # Late reverberation / room-echo tail estimator (decays over ~70ms across 128-sample hops)
+                    self._echo_psd = 0.88 * self._echo_psd + 0.12 * self._prev_frame_pwr
+                self._prev_frame_pwr = pwr
+                total_interf = total_interf + 0.55 * self._echo_psd
+
+            eff_strength = max(strength, 0.72 if echo_cancel else 0.0)
+            snr_post = pwr / np.maximum(total_interf, 1e-12)
+            wiener_gain = np.maximum(1.0 - (1.0 / np.maximum(snr_post, 1.0)), 0.07)
+            final_gain = (1.0 - eff_strength) + eff_strength * wiener_gain
+
+            synth = np.fft.irfft(spec * final_gain, n=n_win) * self._ola_win
+            produced.append(self._ola_overlap + synth[:hop])
+            self._ola_overlap = synth[hop:].copy()
+
+        if produced:
+            self._ola_out = np.concatenate([self._ola_out, *produced])
+        out = self._ola_out[:n_req].copy()
+        self._ola_out = self._ola_out[n_req:]
+        return out

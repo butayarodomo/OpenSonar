@@ -4,6 +4,8 @@ __pycache__/
 build/
 *.spec
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.exe
 .pytest_cache/

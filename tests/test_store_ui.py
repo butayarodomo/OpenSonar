@@ -1,19 +1,26 @@
 """Integration tests for SonarStore, AudioManager, SteelSeries-style PyQt6 UI, and Tkinter fallback UI."""
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
 from PyQt6.QtCore import QPoint
 from PyQt6.QtGui import QCloseEvent
 
+from opensonar import __version__
+import opensonar.app as app_mod
+from opensonar import backend_linux, pulse_dsp
 from opensonar.audio_manager import AudioManager
 from opensonar.ipc import SingleInstanceServer, send_ipc_command
 from opensonar.models import AudioDeviceInfo
 from opensonar.presets import export_sonar_payload, parse_sonar_import_payload
 from opensonar.store import SonarStore
 from opensonar.ui_qt import OpenSonarQtApp
+from opensonar.ui_qt.theme import best_text_on_gradient
 from opensonar.ui_tk import OpenSonarApp
 
 
@@ -32,6 +39,16 @@ class TestStoreAndPureNativeUI(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.db_path = Path(self.tmp.name) / "test.db"
+        # Guarantee zero calls to the host's live PipeWire / PulseAudio session during tests
+        self._p_pactl = patch.object(backend_linux, "_run_pactl", return_value=(127, ""))
+        self._p_tool = patch.object(backend_linux, "_run_tool", return_value=(127, ""))
+        self._p_lp = patch.object(pulse_dsp, "_load_libpulse", return_value=None)
+        self._p_sd_am = patch("opensonar.audio_manager._HAS_SD", False)
+        self._p_sd_be = patch("opensonar.backend_linux._HAS_SD", False)
+        for p in (self._p_pactl, self._p_tool, self._p_lp, self._p_sd_am, self._p_sd_be):
+            p.start()
+            self.addCleanup(p.stop)
+
         self.store = SonarStore(self.db_path)
         self.audio = AudioManager(self.store)
 
@@ -707,14 +724,389 @@ class TestStoreAndPureNativeUI(unittest.TestCase):
         ):
             app = OpenSonarApp(self.store, self.audio)
             try:
+                app.root.withdraw()
                 app.root.update()
                 fader = app.classic_faders["game"]
                 top, bot = fader._y_bounds()
                 fader._on_pointer(_FakeEv(x=20, y=bot - 0.22 * (bot - top)))
                 self.assertAlmostEqual(self.store.get_float("CLASSIC_game_VOLUME"), 0.22, places=2)
+                fader._toggle_mute()
+                self.assertEqual(fader.lbl_pct.cget("text"), "MUTED")
+                app.request_refresh()
+                app._drain_cmd_queue()
                 for tab in ("game", "chatRender", "media", "aux", "chatCapture", "settings", "mixer"):
                     app.switch_tab(tab)
                     app.root.update()
+            finally:
+                app.close()
+
+    def test_mic_gain_independent_of_headphone_master_and_active_in_streamer_mode(self):
+        # Muting or lowering Classic Master (headphones) must NOT mute or attenuate outgoing microphone
+        self.store.set_kv_many({
+            "MODE": "classic",
+            "CLASSIC_MASTER_VOLUME": "0.25",
+            "CLASSIC_MASTER_MUTE": "true",
+            "CLASSIC_chatCapture_VOLUME": "0.90",
+            "CLASSIC_chatCapture_MUTE": "false",
+            "CLASSIC_game_VOLUME": "1.0",
+            "CLASSIC_game_MUTE": "false",
+        })
+        self.assertEqual(self.audio._effective_channel_gain("game"), 0.0)
+        self.assertAlmostEqual(self.audio._effective_channel_gain("chatCapture"), 0.90, places=3)
+
+        # Switching to Streamer mode must keep chatCapture active via the streaming bus (not muted by monitoring sidetone off)
+        self.store.set_kv("MODE", "stream")
+        self.assertAlmostEqual(self.audio._effective_channel_gain("chatCapture"), 1.0, places=3)
+
+    def test_linked_render_channel_volume_ratios_and_fallback_reboot_reset(self):
+        self.store.set_kv_many({
+            "IS_RENDER_LINK_ALL_ENABLED": "true",
+            "CLASSIC_game_VOLUME": "0.800",
+            "CLASSIC_media_VOLUME": "0.400",
+            "CLASSIC_chatCapture_VOLUME": "1.000",
+        })
+        linked = self.audio.adjust_linked_render_volumes("classic", "game", 0.400, False)
+        self.assertAlmostEqual(linked["game"], 0.40, places=2)
+        self.assertAlmostEqual(linked["media"], 0.20, places=2)
+        self.assertAlmostEqual(self.store.get_float("CLASSIC_media_VOLUME"), 0.20, places=2)
+        self.assertAlmostEqual(self.store.get_float("CLASSIC_chatCapture_VOLUME"), 1.00, places=2)
+
+        # Remember priority across restarts = false clears saved priority lists on AudioManager init
+        db2 = Path(self.tmp.name) / "reboot_reset.db"
+        st2 = SonarStore(db2)
+        st2.set_kv_many({
+            "IS_FALLBACK_ON_REBOOT_ENABLED": "false",
+            "FALLBACK_DEVICES_RENDER": ["alsa_out.old"],
+            "FALLBACK_DEVICES_CAPTURE": ["alsa_in.old"],
+        })
+        am2 = AudioManager(st2)
+        try:
+            self.assertEqual(st2.get_json("FALLBACK_DEVICES_RENDER", []), [])
+            self.assertEqual(st2.get_json("FALLBACK_DEVICES_CAPTURE", []), [])
+        finally:
+            am2.shutdown()
+            st2.close()
+
+    def test_store_wal_corrupt_json_recovery_monotonic_favorites_and_import_validation(self):
+        c1 = self.store.create_config("Fav A", "game", {}, select=False)
+        c2 = self.store.create_config("Fav B", "game", {}, select=False)
+        c3 = self.store.create_config("Fav C", "game", {}, select=False)
+        r1 = self.store.set_favorite(c1["id"], True)
+        r2 = self.store.set_favorite(c2["id"], True)
+        self.store.set_favorite(c1["id"], False)
+        r3 = self.store.set_favorite(c3["id"], True)
+        self.assertNotEqual(r2["favoritePosition"], r3["favoritePosition"])
+        # Re-favoriting an already-favorited item preserves its position
+        r3_again = self.store.set_favorite(c3["id"], True)
+        self.assertEqual(r3["favoritePosition"], r3_again["favoritePosition"])
+
+        # Corrupt JSON in DB row falls back gracefully instead of crashing list_configs
+        with self.store._lock:
+            self.store._conn.execute("UPDATE configs SET data = '{corrupt' WHERE id = ?", (c1["id"],))
+            self.store._conn.commit()
+        loaded = next(x for x in self.store.list_configs("game") if x["id"] == c1["id"])
+        self.assertIn("parametricEQ", loaded["data"])
+
+        # Import validation handles lists, null metadata, and rejects primitives
+        name, vad, _cfg = parse_sonar_import_payload([{"name": "Array Preset", "vad": "media", "data": {}}])
+        self.assertEqual((name, vad), ("Array Preset", "media"))
+        name2, vad2, _cfg2 = parse_sonar_import_payload({"metadata": None, "data": {"generalGain": 3.0}}, fallback_vad="aux")
+        self.assertEqual(vad2, "aux")
+        with self.assertRaises(ValueError):
+            parse_sonar_import_payload("not-a-json-object")
+
+    def test_ipc_non_owner_stop_never_deletes_live_socket_and_cli_version(self):
+        sock_path = Path(self.tmp.name) / "owner-guard.sock"
+        srv_a = SingleInstanceServer(on_show=lambda: None, on_quit=lambda: None, sock_path=sock_path)
+        self.assertTrue(srv_a.start())
+        try:
+            srv_b = SingleInstanceServer(on_show=lambda: None, on_quit=lambda: None, sock_path=sock_path)
+            self.assertFalse(srv_b.start())
+            srv_b.stop()
+            # Primary server A's socket must still exist and answer PING
+            self.assertTrue(sock_path.exists())
+            self.assertEqual(send_ipc_command("PING", sock_path=sock_path), "PONG")
+        finally:
+            srv_a.stop()
+            self.assertFalse(sock_path.exists())
+
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as cm:
+                app_mod.main(["--version"])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn(__version__, buf.getvalue())
+
+    def test_contrast_helper_and_mic_studio_play_stop_toggle(self):
+        # Dark purple (#9333EA -> #EC4899) gets crisp white text; bright cyan (#00C6FF -> #3B82F6) or emerald gets legible contrast
+        self.assertEqual(best_text_on_gradient("#9333EA", "#EC4899"), "#FFFFFF")
+        self.assertEqual(best_text_on_gradient("#FF2E63", "#FF6B35"), "#FFFFFF")
+
+        with patch.object(self.audio.backend, "list_sessions", return_value=[]), patch.object(
+            self.audio.backend, "list_devices", return_value=[]
+        ), patch.object(
+            self.audio.backend, "get_active_audio_activity", return_value={"channels": {}, "sessions": set()}
+        ), patch("opensonar.ui_qt.main_window.PulsePeakMeter"):
+            ui = OpenSonarQtApp(self.store, self.audio)
+            try:
+                ui.switch_tab("chatCapture")
+                ui.app.processEvents()
+                # Simulate active playback loop -> clicking Play button stops loop cleanly
+                self.audio._mic_playback_active = True
+                ui._sync_mic_studio_buttons()
+                self.assertIn("Stop", ui.btn_mic_play.text())
+                ui._play_mic_recording()
+                self.assertFalse(self.audio._mic_playback_active)
+                self.assertIn("Play", ui.btn_mic_play.text())
+            finally:
+                ui.close()
+
+    def test_media_deep_bass_reapply_restores_eq_dsp_and_qt_widgets(self):
+        from copy import deepcopy
+        from opensonar.ui_qt.preset_dialog import PresetBrowserDialog
+
+        media_cfgs = self.store.list_configs("media")
+        deep_bass = next(c for c in media_cfgs if c["name"] == "Music: Deep Bass")
+        deep_bass_id = deep_bass["id"]
+        orig_data = deepcopy(deep_bass["data"])
+        self.assertEqual(orig_data["parametricEQ"]["filter2"]["gain"], 6.0)
+        self.assertEqual(orig_data["parametricEQ"]["filter3"]["gain"], 3.0)
+        self.assertEqual(orig_data["parametricEQ"]["filter4"]["gain"], -2.5)
+        self.assertEqual(orig_data["parametricEQ"]["filter9"]["gain"], 3.0)
+
+        with patch.object(self.audio.backend, "list_sessions", return_value=[]), patch.object(
+            self.audio.backend, "list_devices", return_value=[]
+        ), patch.object(
+            self.audio.backend, "get_active_audio_activity", return_value={"channels": {}, "sessions": set()}
+        ), patch("opensonar.ui_qt.main_window.PulsePeakMeter"):
+            ui = OpenSonarQtApp(self.store, self.audio)
+            try:
+                ui.root.show()
+                ui.switch_tab("media")
+                ui._activate_preset_id(deep_bass_id)
+                ui.chan_eq.select_band(2)
+                ui.app.processEvents()
+
+                self.assertAlmostEqual(ui.chan_eq.sl_gain.value(), 6.0, places=2)
+                self.assertAlmostEqual(ui.chan_eq.sl_freq.value(), 60.0, places=1)
+                self.assertFalse(ui.selected_configs["media"]["isModified"])
+
+                # 1) Modify EQ (Reset Flat + drag band 2 + tone + smart volume + spatial reverb) and flush
+                ui.chan_eq.reset_flat()
+                ui.chan_eq.sl_gain.setValue(-4.5, notify=True)
+                ui.chan_eq.sl_freq.setValue(120.0, notify=True)
+                ui._on_tone_knob("bassBoostState", True, 3.5)
+                ui.sw_sv.setChecked(True, emit=True)
+                ui.spatial_panel.sl_reverb.setValue(-12.0, notify=True)
+                ui._flush_config_save()
+
+                # Second edit AFTER flush verifies chan_eq._config stays bound (no detached dict aliasing)
+                ui.chan_eq.select_band(3)
+                ui.chan_eq.sl_gain.setValue(-5.0, notify=True)
+                ui._flush_config_save()
+                ui.chan_eq.select_band(2)
+                ui.app.processEvents()
+
+                self.assertTrue(ui.selected_configs["media"]["isModified"])
+                self.assertIn("*", ui.btn_chan_preset.fullText())
+                self.assertEqual(ui.selected_configs["media"]["data"]["parametricEQ"]["filter2"]["gain"], -4.5)
+                self.assertEqual(ui.selected_configs["media"]["data"]["parametricEQ"]["filter3"]["gain"], -5.0)
+                self.assertEqual(self.audio.render_dsps["media"]._config["parametricEQ"]["filter2"]["gain"], -4.5)
+                self.assertEqual(self.audio.render_dsps["media"]._config["parametricEQ"]["filter3"]["gain"], -5.0)
+
+                # Underlying factory preset row in SQLite configs table must NEVER be mutated
+                db_deep_bass = next(c for c in self.store.list_configs("media") if c["id"] == deep_bass_id)
+                self.assertEqual(db_deep_bass["data"], orig_data)
+
+                # 2) Re-apply the ALREADY active preset directly via Quick Preset chip click
+                chip_clicked = False
+                for idx in range(ui.quick_chips_lay.count()):
+                    w = ui.quick_chips_lay.itemAt(idx).widget()
+                    if w is not None and w.fullText() == "Music: Deep Bass":
+                        w.click()
+                        chip_clicked = True
+                        break
+                self.assertTrue(chip_clicked, "Active preset chip should be available in Quick Presets")
+                ui.app.processEvents()
+
+                self.assertFalse(ui.selected_configs["media"]["isModified"])
+                self.assertNotIn("*", ui.btn_chan_preset.fullText())
+                self.assertEqual(ui.selected_configs["media"]["data"], orig_data)
+                self.assertEqual(ui.chan_eq._config, orig_data)
+                self.assertEqual(self.audio.render_dsps["media"]._config, orig_data)
+                self.assertAlmostEqual(ui.chan_eq.sl_gain.value(), 6.0, places=2)
+                self.assertAlmostEqual(ui.chan_eq.sl_freq.value(), 60.0, places=1)
+                self.assertAlmostEqual(ui._tone_knobs["bassBoostState"].dial._value, 0.0, places=2)
+                self.assertFalse(ui.sw_sv.isChecked())
+                self.assertAlmostEqual(ui.spatial_panel.sl_reverb.value(), -6.0, places=2)
+
+                # 3) Modify EQ again WITHOUT flushing (pending save timer active), then re-apply via PresetBrowserDialog
+                ui.chan_eq.sl_gain.setValue(-7.0, notify=True)
+                self.assertTrue(ui._save_timer.isActive())
+                dlg = PresetBrowserDialog(
+                    ui.root,
+                    "media",
+                    "Media",
+                    self.store.list_configs("media"),
+                    deep_bass_id,
+                    on_select=ui._activate_preset_id,
+                    on_toggle_fav=lambda _cid: None,
+                    on_delete=lambda _cid: None,
+                    selected_modified=True,
+                )
+                try:
+                    self.assertEqual(dlg.btn_apply.text(), "Restore Preset")
+                    dlg._apply_current()
+                finally:
+                    dlg.close()
+                ui.app.processEvents()
+
+                self.assertFalse(ui._save_timer.isActive())
+                self.assertEqual(ui.selected_configs["media"]["data"], orig_data)
+                self.assertAlmostEqual(ui.chan_eq.sl_gain.value(), 6.0, places=2)
+                self.assertEqual(self.audio.render_dsps["media"]._config["parametricEQ"]["filter2"]["gain"], 6.0)
+            finally:
+                ui.close()
+
+    def test_deep_bass_switch_away_and_back_restart_persistence_and_custom_snapshot(self):
+        from copy import deepcopy
+
+        media_cfgs = self.store.list_configs("media")
+        deep_bass = next(c for c in media_cfgs if c["name"] == "Music: Deep Bass")
+        punchy = next(c for c in media_cfgs if c["name"] == "Music: Punchy")
+        orig_deep_bass = deepcopy(deep_bass["data"])
+
+        self.store.select_config(deep_bass["id"])
+        tweaked = deepcopy(orig_deep_bass)
+        tweaked["parametricEQ"]["filter2"]["gain"] = -8.0
+        tweaked["parametricEQ"]["filter9"]["gain"] = 0.0
+        saved = self.store.save_active_config_data("media", tweaked)
+        self.assertIsNotNone(saved)
+        self.assertTrue(saved["isModified"])
+
+        # Built-in factory presets cannot be overwritten via update_config either
+        self.assertIsNone(self.store.update_config(deep_bass["id"], tweaked))
+
+        # Simulate app restart without re-applying preset: live channel tweaks MUST persist
+        self.audio.shutdown()
+        self.store.close()
+        self.store = SonarStore(self.db_path)
+        self.audio = AudioManager(self.store)
+
+        reloaded_media = self.store.get_selected_configs()["media"]
+        self.assertEqual(reloaded_media["id"], deep_bass["id"])
+        self.assertTrue(reloaded_media["isModified"])
+        self.assertEqual(reloaded_media["data"]["parametricEQ"]["filter2"]["gain"], -8.0)
+        self.assertEqual(self.audio.render_dsps["media"]._config["parametricEQ"]["filter2"]["gain"], -8.0)
+
+        # Switch away to another preset and switch back -> Deep Bass MUST be 100% original factory EQ
+        self.store.select_config(punchy["id"])
+        self.assertEqual(self.store.get_selected_configs()["media"]["id"], punchy["id"])
+        restored = self.store.select_config(deep_bass["id"])
+        self.assertIsNotNone(restored)
+        self.assertFalse(restored["isModified"])
+        self.assertEqual(restored["data"], orig_deep_bass)
+        self.audio.sync_dsps_from_store()
+        self.assertEqual(self.audio.render_dsps["media"]._config, orig_deep_bass)
+
+        # Saved custom presets also restore cleanly to their saved snapshot after live tweaks
+        custom_data = deepcopy(orig_deep_bass)
+        custom_data["parametricEQ"]["filter2"]["gain"] = 4.5
+        custom = self.store.create_config("My Media Mix", "media", custom_data, select=True)
+        custom_tweaked = deepcopy(custom["data"])
+        custom_tweaked["parametricEQ"]["filter2"]["gain"] = -3.0
+        self.store.save_active_config_data("media", custom_tweaked)
+        self.assertEqual(self.store.get_selected_configs()["media"]["data"]["parametricEQ"]["filter2"]["gain"], -3.0)
+        reapplied_custom = self.store.select_config(custom["id"])
+        self.assertEqual(reapplied_custom["data"]["parametricEQ"]["filter2"]["gain"], 4.5)
+        self.assertFalse(reapplied_custom["isModified"])
+
+    def test_legacy_corrupted_builtin_presets_repaired_preserving_user_data(self):
+        import json
+        import sqlite3
+        from copy import deepcopy
+
+        legacy_db = Path(self.tmp.name) / "legacy_schema.db"
+        st0 = SonarStore(legacy_db)
+        media_cfgs = st0.list_configs("media")
+        deep_bass = next(c for c in media_cfgs if c["name"] == "Music: Deep Bass")
+        orig_deep_bass = deepcopy(deep_bass["data"])
+        st0.select_config(deep_bass["id"])
+        st0.set_favorite(deep_bass["id"], True)
+        custom_data = deepcopy(orig_deep_bass)
+        custom_data["parametricEQ"]["filter5"]["gain"] = 5.5
+        custom = st0.create_config("User Favorite Custom", "media", custom_data, select=False)
+        st0.set_kv("CLASSIC_media_VOLUME", "0.730")
+        st0.set_kv("SELECTED_OUTPUT_DEVICE", "alsa_out.custom_dac")
+        st0.close()
+
+        # Simulate a legacy pre-migration SQLite DB without working_data column and with corrupted Deep Bass row
+        corrupted = deepcopy(orig_deep_bass)
+        for idx in (2, 3, 4, 9):
+            corrupted["parametricEQ"][f"filter{idx}"]["gain"] = 0.0
+        corrupted["reverbGainDB"] = -11.0
+        conn = sqlite3.connect(str(legacy_db))
+        try:
+            conn.execute("UPDATE configs SET data = ? WHERE id = ?", (json.dumps(corrupted), deep_bass["id"]))
+            conn.execute("ALTER TABLE selected_config RENAME TO selected_config_new")
+            conn.execute("CREATE TABLE selected_config (vad TEXT PRIMARY KEY, config_id TEXT NOT NULL)")
+            conn.execute("INSERT INTO selected_config (vad, config_id) SELECT vad, config_id FROM selected_config_new")
+            conn.execute("DROP TABLE selected_config_new")
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Re-open with current SonarStore -> migrates schema and repairs corrupted built-in rows safely
+        st1 = SonarStore(legacy_db)
+        try:
+            repaired_row = next(c for c in st1.list_configs("media") if c["id"] == deep_bass["id"])
+            self.assertEqual(repaired_row["data"], orig_deep_bass)
+            self.assertTrue(repaired_row["isFavorite"])
+
+            sel_media = st1.get_selected_configs()["media"]
+            self.assertEqual(sel_media["id"], deep_bass["id"])
+            self.assertEqual(sel_media["data"], orig_deep_bass)
+            self.assertFalse(sel_media["isModified"])
+
+            # Custom user preset and user settings are completely untouched
+            reloaded_custom = next(c for c in st1.list_configs("media") if c["id"] == custom["id"])
+            self.assertEqual(reloaded_custom["data"]["parametricEQ"]["filter5"]["gain"], 5.5)
+            self.assertAlmostEqual(st1.get_float("CLASSIC_media_VOLUME"), 0.73, places=3)
+            self.assertEqual(st1.get_kv("SELECTED_OUTPUT_DEVICE"), "alsa_out.custom_dac")
+        finally:
+            st1.close()
+
+    def test_tkinter_preset_reapply_restores_eq_and_cancels_pending_save(self):
+        from copy import deepcopy
+
+        deep_bass = next(c for c in self.store.list_configs("media") if c["name"] == "Music: Deep Bass")
+        orig_data = deepcopy(deep_bass["data"])
+
+        with patch.object(self.audio.backend, "list_sessions", return_value=[]), patch.object(
+            self.audio.backend, "list_devices", return_value=[]
+        ):
+            app = OpenSonarApp(self.store, self.audio)
+            try:
+                app.root.withdraw()
+                app.switch_tab("media")
+                app._activate_preset_id(deep_bass["id"])
+                app.chan_eq.select_band(2)
+                app.root.update()
+                self.assertAlmostEqual(app.chan_eq.sl_gain.get_value(), 6.0, places=2)
+
+                # Reset flat leaves a pending save timer; re-applying immediately cancels it and restores EQ
+                app.chan_eq.reset_flat()
+                self.assertIsNotNone(app._save_timer)
+                self.assertAlmostEqual(app.chan_eq.sl_gain.get_value(), 0.0, places=2)
+
+                app._activate_preset_id(deep_bass["id"])
+                app.root.update()
+                self.assertIsNone(app._save_timer)
+                self.assertEqual(app.selected_configs["media"]["data"], orig_data)
+                self.assertAlmostEqual(app.chan_eq.sl_gain.get_value(), 6.0, places=2)
+                self.assertEqual(self.audio.render_dsps["media"]._config, orig_data)
             finally:
                 app.close()
 

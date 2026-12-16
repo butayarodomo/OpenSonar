@@ -73,6 +73,7 @@ class PresetModalDialog(tk.Toplevel):
         on_select: Callable[[str], None],
         on_toggle_fav: Callable[[str], None],
         on_delete: Callable[[str], None],
+        selected_modified: bool = False,
     ) -> None:
         super().__init__(parent)
         self.title(f"Select Preset — {role_label}")
@@ -85,6 +86,7 @@ class PresetModalDialog(tk.Toplevel):
         self._configs = list(configs)
         self._filtered: list[dict[str, Any]] = []
         self._selected_id = selected_id
+        self._selected_modified = bool(selected_modified)
         self._filter_mode = "all"
         self.on_select = on_select
         self.on_toggle_fav = on_toggle_fav
@@ -163,15 +165,23 @@ class PresetModalDialog(tk.Toplevel):
         self.btn_fav.pack(side="left", padx=(0, 6))
         self.btn_del = ttk.Button(foot, text="Delete Custom", style="Danger.TButton", command=self._delete_current)
         self.btn_del.pack(side="left")
-        ttk.Button(foot, text="Apply Preset", style="Accent.TButton", command=self._apply_current).pack(side="right")
+        self.btn_apply = ttk.Button(foot, text="Apply Preset", style="Accent.TButton", command=self._apply_current)
+        self.btn_apply.pack(side="right")
 
         self.bind("<Escape>", lambda _e: self.destroy())
         self.bind("<Return>", lambda _e: self._apply_current())
         self._set_filter_mode("all")
 
-    def update_configs(self, configs: list[dict[str, Any]], selected_id: str) -> None:
+    def update_configs(
+        self,
+        configs: list[dict[str, Any]],
+        selected_id: str,
+        selected_modified: bool | None = None,
+    ) -> None:
         self._configs = list(configs)
         self._selected_id = selected_id
+        if selected_modified is not None:
+            self._selected_modified = bool(selected_modified)
         self._refresh_list()
 
     def _set_filter_mode(self, mode: str) -> None:
@@ -201,7 +211,10 @@ class PresetModalDialog(tk.Toplevel):
         for idx, c in enumerate(self._filtered):
             star = "★ " if c.get("isFavorite") else "   "
             kind = "[Factory]" if c.get("isPreset") else "[Custom]"
-            mark = "  ◀ ACTIVE" if c["id"] == self._selected_id else ""
+            if c["id"] == self._selected_id:
+                mark = "  ◀ ACTIVE (Modified)" if self._selected_modified else "  ◀ ACTIVE"
+            else:
+                mark = ""
             self.listbox.insert("end", f"{star}{c['name']}   {kind}{mark}")
             if c["id"] == self._selected_id:
                 sel_idx = idx
@@ -229,6 +242,9 @@ class PresetModalDialog(tk.Toplevel):
             return
         self.btn_fav.configure(state="normal", text="☆ Unfavorite" if item.get("isFavorite") else "★ Favorite")
         self.btn_del.configure(state="disabled" if item.get("isPreset") else "normal")
+        self.btn_apply.configure(
+            text="Restore Preset" if (item["id"] == self._selected_id and self._selected_modified) else "Apply Preset"
+        )
 
     def _apply_current(self) -> None:
         item = self._highlighted_item()

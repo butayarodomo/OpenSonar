@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, asdict
 from enum import Enum
+import math
 from typing import Any
 
 
@@ -85,8 +86,21 @@ DEFAULT_SURROUND_CHANNELS = {
 }
 
 
-def clamp(val: float, lo: float, hi: float) -> float:
-    return max(lo, min(hi, float(val)))
+def safe_float(val: Any, default: float = 0.0) -> float:
+    """Convert value to a finite float, returning default on None, NaN, Inf, or parse errors."""
+    if val is None or isinstance(val, bool):
+        return float(default)
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return float(default)
+    return f if math.isfinite(f) else float(default)
+
+
+def clamp(val: Any, lo: float, hi: float, default: float | None = None) -> float:
+    fallback = lo if default is None else float(default)
+    f = safe_float(val, fallback)
+    return max(lo, min(hi, f))
 
 
 def fader_dot_rgb(t: float) -> tuple[int, int, int]:
@@ -171,21 +185,25 @@ def default_capture_config() -> dict[str, Any]:
 
 
 def sanitize_filter(raw: dict[str, Any], fallback_freq: float = 1000.0) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raw = {}
     valid_types = {f.value for f in FilterType}
     ftype = raw.get("type", FilterType.PEAKING_EQ.value)
     if ftype not in valid_types:
         ftype = FilterType.PEAKING_EQ.value
     return {
         "enabled": bool(raw.get("enabled", True)),
-        "frequency": clamp(raw.get("frequency", fallback_freq), 20.0, 20000.0),
-        "gain": clamp(raw.get("gain", 0.0), -12.0, 12.0),
-        "qFactor": clamp(raw.get("qFactor", 0.707), 0.1, 10.0),
+        "frequency": clamp(raw.get("frequency", fallback_freq), 20.0, 20000.0, default=fallback_freq),
+        "gain": clamp(raw.get("gain", 0.0), -12.0, 12.0, default=0.0),
+        "qFactor": clamp(raw.get("qFactor", 0.707), 0.1, 10.0, default=0.707),
         "type": ftype,
     }
 
 
 def sanitize_config_data(role: str, raw: dict[str, Any]) -> dict[str, Any]:
     """Normalize and clamp incoming config JSON for render or capture role."""
+    if not isinstance(raw, dict):
+        raw = {}
     is_capture = role == VirtualAudioDevice.CHAT_CAPTURE.value
     base = default_capture_config() if is_capture else default_render_config()
 
@@ -211,15 +229,16 @@ def sanitize_config_data(role: str, raw: dict[str, Any]) -> dict[str, Any]:
         ):
             v = raw.get(k)
             if isinstance(v, dict):
+                def_val = float(base[k]["value"])
                 base[k] = {
                     "enabled": bool(v.get("enabled", base[k]["enabled"])),
-                    "value": clamp(v.get("value", base[k]["value"]), lo, hi),
+                    "value": clamp(v.get("value", def_val), lo, hi, default=def_val),
                 }
         if "acousticEchoCancelingState" in raw:
             base["acousticEchoCancelingState"] = bool(raw["acousticEchoCancelingState"])
         return base
 
-    base["generalGain"] = clamp(raw.get("generalGain", 0.0), -12.0, 12.0)
+    base["generalGain"] = clamp(raw.get("generalGain", 0.0), -12.0, 12.0, default=0.0)
     for k, lo, hi in (
         ("bassBoostState", -12.0, 12.0),
         ("trebleBoostState", -12.0, 12.0),
@@ -229,7 +248,7 @@ def sanitize_config_data(role: str, raw: dict[str, Any]) -> dict[str, Any]:
         if isinstance(v, dict):
             base[k] = {
                 "enabled": bool(v.get("enabled", False)),
-                "value": clamp(v.get("value", 0.0), lo, hi),
+                "value": clamp(v.get("value", 0.0), lo, hi, default=0.0),
             }
     sv = raw.get("smartVolume")
     if isinstance(sv, dict):
@@ -238,13 +257,13 @@ def sanitize_config_data(role: str, raw: dict[str, Any]) -> dict[str, Any]:
             loud = LoudnessType.BALANCED.value
         base["smartVolume"] = {
             "enabled": bool(sv.get("enabled", False)),
-            "volumeLevel": clamp(sv.get("volumeLevel", 0.0), -12.0, 12.0),
+            "volumeLevel": clamp(sv.get("volumeLevel", 0.0), -12.0, 12.0, default=0.0),
             "loudness": loud,
         }
     if "virtualSurroundState" in raw:
         base["virtualSurroundState"] = bool(raw["virtualSurroundState"])
     if "reverbGainDB" in raw:
-        base["reverbGainDB"] = clamp(raw["reverbGainDB"], -24.0, 0.0)
+        base["reverbGainDB"] = clamp(raw["reverbGainDB"], -24.0, 0.0, default=-6.0)
     ff = raw.get("formFactor")
     if ff in (FormFactor.HEADPHONES.value, FormFactor.SPEAKERS.value):
         base["formFactor"] = ff
@@ -253,8 +272,13 @@ def sanitize_config_data(role: str, raw: dict[str, Any]) -> dict[str, Any]:
         for ch_name, ch_def in DEFAULT_SURROUND_CHANNELS.items():
             if isinstance(vsc.get(ch_name), dict):
                 base["virtualSurroundChannels"][ch_name] = {
-                    "position": clamp(vsc[ch_name].get("position", ch_def["position"]), -180.0, 180.0),
-                    "gain": clamp(vsc[ch_name].get("gain", 0.0), -12.0, 12.0),
+                    "position": clamp(
+                        vsc[ch_name].get("position", ch_def["position"]),
+                        -180.0,
+                        180.0,
+                        default=float(ch_def["position"]),
+                    ),
+                    "gain": clamp(vsc[ch_name].get("gain", 0.0), -12.0, 12.0, default=0.0),
                 }
     return base
 

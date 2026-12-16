@@ -61,6 +61,7 @@ from .theme import (
     TEXT_PRIMARY,
     TEXT_SECONDARY,
     WARN,
+    best_text_on_gradient,
     build_qss,
     draw_vector_icon,
     make_icon,
@@ -231,6 +232,10 @@ class OpenSonarQtApp:
         self._activity_lock = threading.Lock()
         self._live_channels: dict[str, bool] = {}
         self._live_sessions: set[str] = set()
+        self._activity_sessions_snap: list[dict[str, Any]] = []
+        self._activity_tab_snap: str = self.active_tab
+        self._ui_visible_event = threading.Event()
+        self._ui_visible_event.set()
         self._smooth_ch: dict[str, float] = {}
         self._smooth_sess: dict[str, float] = {}
         self._anim_phase = 0.0
@@ -255,14 +260,13 @@ class OpenSonarQtApp:
 
         self._suppress_ui = False
         self._pending_save_role: str | None = None
+        self._role_preset_counts: dict[str, int] = {}
         self._sample_playing: str | None = None
         self._sample_role: str = VirtualAudioDevice.GAME.value
         self._sample_bypass = False
         self._mic_rec_bypass = False
         self._closed = False
         self._last_session_sig: list[tuple[Any, ...]] = []
-        self._render_id_by_label: dict[str, str] = {}
-        self._capture_id_by_label: dict[str, str] = {}
 
         self._build_shell()
         self._tray: QSystemTrayIcon | None = None
@@ -401,6 +405,7 @@ class OpenSonarQtApp:
         sonar_lbl.setStyleSheet(f"color: {TEXT_PRIMARY}; letter-spacing: 0.8px;")
         ver_lbl = QLabel(f"v{__version__}", top_hdr)
         ver_lbl.setFont(ui_font(8, bold=True, mono=True))
+        ver_lbl.setToolTip(f"{__app_name__} v{__version__} — Linux PipeWire / PulseAudio Studio")
         ver_lbl.setStyleSheet(
             f"background-color: {qss_gradient('rgba(255, 30, 122, 0.20)', 'rgba(255, 154, 0, 0.20)')}; color: #FF8B54; "
             f"border: 1px solid rgba(255, 107, 43, 0.45); border-radius: 4px; padding: 1px 5px;"
@@ -510,7 +515,7 @@ class OpenSonarQtApp:
         self.lbl_toast = ElidedLabel("Ready — OpenSonar Linux Native Engine (SteelSeries GG Sonar Layout)", foot)
         self.lbl_toast.setFont(ui_font(9))
         self.lbl_toast.setStyleSheet(f"color: {TEXT_SECONDARY};")
-        lbl_sig = QLabel("PipeWire / PulseAudio Pure Native DSP", foot)
+        lbl_sig = QLabel(f"OpenSonar v{__version__} • PipeWire / PulseAudio Native DSP", foot)
         lbl_sig.setFont(ui_font(9, mono=True))
         lbl_sig.setStyleSheet(f"color: {TEXT_MUTED};")
         flay.addWidget(self.lbl_toast, stretch=1)
@@ -630,7 +635,7 @@ class OpenSonarQtApp:
                 st.enableChanged.connect(lambda en, b=bus, rk=rkey: self._on_stream_enable(b, rk, en))
                 if rkey == "master":
                     flow = "render" if bus == "monitoring" else "stream"
-                    st.deviceSelected.connect(lambda lbl, fl=flow: self._on_select_device_label(fl, lbl))
+                    st.deviceIdSelected.connect(lambda did, fl=flow: self._on_select_device_id(fl, did))
                 row_f.addWidget(st, stretch=1)
                 self.stream_faders[(bus, rkey)] = st
             b_lay.addLayout(row_f)
@@ -672,7 +677,7 @@ class OpenSonarQtApp:
         self.btn_chan_preset = ElidedButton("Preset: Flat (Reference)  (360) ▾", hero)
         self.btn_chan_preset.setObjectName("AccentBtn")
         self.btn_chan_preset.setMinimumWidth(160)
-        self.btn_chan_preset.setMaximumWidth(320)
+        self.btn_chan_preset.setMaximumWidth(370)
         self.btn_chan_preset.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.btn_chan_preset.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_chan_preset.clicked.connect(self._open_preset_modal)
@@ -840,7 +845,7 @@ class OpenSonarQtApp:
         self.btn_mic_preset = ElidedButton("Mic Preset ▾", hdr)
         self.btn_mic_preset.setObjectName("AccentBtn")
         self.btn_mic_preset.setMinimumWidth(160)
-        self.btn_mic_preset.setMaximumWidth(320)
+        self.btn_mic_preset.setMaximumWidth(370)
         self.btn_mic_preset.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.btn_mic_preset.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_mic_preset.clicked.connect(self._open_preset_modal)
@@ -1010,6 +1015,8 @@ class OpenSonarQtApp:
         if self._save_timer.isActive():
             self._flush_config_save()
         self.active_tab = tab_key
+        with self._activity_lock:
+            self._activity_tab_snap = tab_key
         for key, (btn, underline, accent) in self._tab_btns.items():
             active = key == tab_key
             icon_key = key if key != "settings" else "backup"
@@ -1121,10 +1128,6 @@ class OpenSonarQtApp:
 
     def _render_device_combos(self) -> None:
         renders, captures = self._physical_device_pools()
-        self._render_id_by_label = {f"{d['name']} [{d['sample_rate']}Hz]": d["id"] for d in renders}
-        self._capture_id_by_label = {f"{d['name']} [{d['sample_rate']}Hz]": d["id"] for d in captures}
-        r_labels = list(self._render_id_by_label.keys())
-
         sel_out = self.store.get_kv("SELECTED_OUTPUT_DEVICE", "")
         sel_str = self.store.get_kv("SELECTED_STREAM_OUTPUT_DEVICE", "")
 
@@ -1137,15 +1140,10 @@ class OpenSonarQtApp:
             def_dev = next((d for d in devs if d.get("is_default")), devs[0] if devs else None)
             return def_dev["id"] if def_dev else ""
 
-        def _pick_lbl(mapping: dict[str, str], wanted_id: str, devs: list[dict[str, Any]], flow: str) -> str:
-            wid = _pick_id(wanted_id, devs, flow)
-            for lbl, did in mapping.items():
-                if did == wid:
-                    return lbl
-            return next(iter(mapping), "")
-
         eff_out_id = _pick_id(sel_out, renders, "render")
+        eff_str_id = _pick_id(sel_str or sel_out, renders, "render")
         render_opts = [(d["name"], d["id"]) for d in renders]
+        stream_opts = [(f"{d['name']} [{d['sample_rate']}Hz]", d["id"]) for d in renders]
         cap_opts = [(d["name"], d["id"]) for d in captures]
 
         self.classic_faders["master"].setDeviceOptions(render_opts, eff_out_id)
@@ -1157,10 +1155,8 @@ class OpenSonarQtApp:
         )
         self.classic_faders["chatCapture"].setDeviceOptions(cap_opts, mic_tgt)
 
-        out_lbl = _pick_lbl(self._render_id_by_label, sel_out, renders, "render")
-        str_lbl = _pick_lbl(self._render_id_by_label, sel_str or sel_out, renders, "render")
-        self.stream_faders[("monitoring", "master")].setDeviceChoices(r_labels, out_lbl)
-        self.stream_faders[("streaming", "master")].setDeviceChoices(r_labels, str_lbl)
+        self.stream_faders[("monitoring", "master")].setDeviceOptions(stream_opts, eff_out_id)
+        self.stream_faders[("streaming", "master")].setDeviceOptions(stream_opts, eff_str_id)
         self._sync_channel_device_combos()
 
     def _sync_channel_device_combos(self) -> None:
@@ -1207,7 +1203,7 @@ class OpenSonarQtApp:
         active = bool(vs.get("bridgeActive")) or ready == total
         if active:
             self.btn_bridge_top.setText(f"● Sinks {ready}/{total}")
-            self.btn_bridge_top.setToolTip("PipeWire Virtual Sinks active — click to toggle")
+            self.btn_bridge_top.setToolTip("PipeWire Virtual Sinks active — click to refresh routing")
             self.btn_bridge_top.setStyleSheet(
                 f"QPushButton {{ background-color: {qss_gradient('rgba(16, 185, 129, 0.20)', 'rgba(6, 182, 212, 0.20)')}; color: #86EFAC; "
                 f"border: 1px solid rgba(34, 197, 94, 0.45); border-radius: 6px; padding: 5px 9px; font-size: 11px; font-weight: 700; }}"
@@ -1265,6 +1261,7 @@ class OpenSonarQtApp:
             include_mic=(self.active_tab == VirtualAudioDevice.CHAT_CAPTURE.value),
         )
         with self._activity_lock:
+            self._activity_sessions_snap = list(self.sessions)
             self._live_sessions = {str(s["id"]) for s in self.sessions if s.get("playing")}
 
     def _auto_poll_sessions(self) -> None:
@@ -1282,6 +1279,7 @@ class OpenSonarQtApp:
             include_mic=(self.active_tab == VirtualAudioDevice.CHAT_CAPTURE.value),
         )
         with self._activity_lock:
+            self._activity_sessions_snap = list(new_sessions)
             self._live_sessions = {str(s["id"]) for s in new_sessions if s.get("playing")}
 
     # ------------------------------------------------------------------ Mixer Handlers
@@ -1330,16 +1328,32 @@ class OpenSonarQtApp:
         self.audio.queue_channel_volume({})
 
     def _on_classic_fader(self, role: str, vol: float, muted: bool) -> None:
-        prefix = "CLASSIC_MASTER" if role == "master" else f"CLASSIC_{role}"
-        self.store.set_kv(f"{prefix}_VOLUME", f"{clamp(vol, 0.0, 1.0):.3f}")
-        self.store.set_kv(f"{prefix}_MUTE", "true" if muted else "false")
-        self.audio.queue_channel_volume({})
+        if role == "master":
+            self.store.set_kv_many({
+                "CLASSIC_MASTER_VOLUME": f"{clamp(vol, 0.0, 1.0):.3f}",
+                "CLASSIC_MASTER_MUTE": "true" if muted else "false",
+            })
+            self.audio.queue_channel_volume({})
+            return
+        linked = self.audio.adjust_linked_render_volumes("classic", role, vol, muted)
+        for other_rk, other_vol in linked.items():
+            if other_rk != role and other_rk in self.classic_faders:
+                other_strip = self.classic_faders[other_rk]
+                other_strip.sync(other_vol, other_strip._muted)
 
     def _on_stream_fader(self, bus: str, role: str, vol: float, muted: bool) -> None:
-        prefix = f"STREAM_{bus}_MASTER" if role == "master" else f"STREAM_{bus}_{role}"
-        self.store.set_kv(f"{prefix}_VOLUME", f"{clamp(vol, 0.0, 1.0):.3f}")
-        self.store.set_kv(f"{prefix}_MUTE", "true" if muted else "false")
-        self.audio.queue_channel_volume({})
+        if role == "master":
+            self.store.set_kv_many({
+                f"STREAM_{bus}_MASTER_VOLUME": f"{clamp(vol, 0.0, 1.0):.3f}",
+                f"STREAM_{bus}_MASTER_MUTE": "true" if muted else "false",
+            })
+            self.audio.queue_channel_volume({})
+            return
+        linked = self.audio.adjust_linked_render_volumes("stream", role, vol, muted, bus=bus)
+        for other_rk, other_vol in linked.items():
+            if other_rk != role and (bus, other_rk) in self.stream_faders:
+                other_strip = self.stream_faders[(bus, other_rk)]
+                other_strip.sync(other_vol, other_strip._muted, other_strip._enabled)
 
     def _on_stream_enable(self, bus: str, role: str, enabled: bool) -> None:
         self.store.set_kv(f"STREAM_{bus}_{role}_ENABLED", "true" if enabled else "false")
@@ -1350,9 +1364,20 @@ class OpenSonarQtApp:
         if not ok:
             self.show_toast(f"Activate Virtual Sinks first before moving {name}")
             return
+        if name:
+            routes = self.store.get_json("APP_ROUTES", {})
+            if not isinstance(routes, dict):
+                routes = {}
+            if channel == "unassigned":
+                routes.pop(name, None)
+            else:
+                routes[name] = channel
+            self.store.set_kv("APP_ROUTES", routes)
         for s in self.sessions:
             if str(s.get("id")) == str(sid):
                 s["channel"] = channel
+        with self._activity_lock:
+            self._activity_sessions_snap = list(self.sessions)
         self._last_session_sig = self._session_sig(self.sessions)
         self.routing_board.render(self.sessions, self.virtual_status.get("channels", {}))
         self.show_toast(f"Moved {name} -> {ROLE_LABELS.get(channel, 'Default Output')}")
@@ -1383,9 +1408,10 @@ class OpenSonarQtApp:
 
         cfgs = self.store.list_configs(role)
         favs = [c for c in cfgs if c.get("isFavorite")]
+        active_cfgs = [c for c in cfgs if c["id"] == active_id]
         picks: list[dict[str, Any]] = []
         seen: set[str] = set()
-        for src in (favs, cfgs):
+        for src in (favs, active_cfgs, cfgs):
             for c in src:
                 if c["id"] not in seen:
                     picks.append(c)
@@ -1397,16 +1423,18 @@ class OpenSonarQtApp:
 
         accent = ROLE_COLORS.get(role, SONAR_BLUE)
         c1, c2 = role_gradient_pair(role, accent)
+        fg_chip = best_text_on_gradient(c1, c2)
         for c in picks:
             active = c["id"] == active_id
             b = ElidedButton(c["name"], self.quick_chips_wrap)
             b.setMinimumWidth(44)
-            b.setMaximumWidth(145)
+            b.setMaximumWidth(165)
             b.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             if active:
+                b.setToolTip(f"{c['name']} — click to restore original preset settings")
                 b.setStyleSheet(
-                    f"QPushButton {{ background-color: {qss_gradient(c1, c2)}; color: #0B0E14; border: none; "
+                    f"QPushButton {{ background-color: {qss_gradient(c1, c2)}; color: {fg_chip}; border: none; "
                     f"border-radius: 5px; padding: 4px 7px; font-size: 10px; font-weight: 700; }}"
                 )
             else:
@@ -1418,23 +1446,40 @@ class OpenSonarQtApp:
             b.clicked.connect(lambda _c=False, cid=c["id"]: self._activate_preset_id(cid))
             self.quick_chips_lay.addWidget(b)
 
+    def _sync_preset_modified_label(self, role: str) -> None:
+        row = self.selected_configs.get(role)
+        if not row:
+            return
+        count = self._role_preset_counts.get(role)
+        if count is None:
+            count = len(self.store.list_configs(role))
+            self._role_preset_counts[role] = count
+        mod_suffix = " *" if row.get("isModified") else ""
+        if role == VirtualAudioDevice.CHAT_CAPTURE.value:
+            self.btn_mic_preset.setText(f"Mic Preset: {row['name']}{mod_suffix} ({count}) ▾")
+        elif role == self.active_role:
+            self.btn_chan_preset.setText(f"Preset: {row['name']}{mod_suffix}  ({count}) ▾")
+
     def render_channel_view(self) -> None:
         row = self._current_cfg_row()
         data = row["data"]
         role = self.active_role
         col = ROLE_COLORS.get(role, SS_ORANGE)
         c1, c2 = role_gradient_pair(role, col)
+        fg_badge = best_text_on_gradient(c1, c2)
         all_cfgs = self.store.list_configs(role)
+        self._role_preset_counts[role] = len(all_cfgs)
 
         self._suppress_ui = True
         try:
             self.lbl_chan_badge.setText(ROLE_LABELS.get(role, role).upper())
             self.lbl_chan_badge.setStyleSheet(
-                f"background-color: {qss_gradient(c1, c2)}; color: #091018; border-radius: 6px; padding: 5px 12px;"
+                f"background-color: {qss_gradient(c1, c2)}; color: {fg_badge}; border-radius: 6px; padding: 5px 12px;"
             )
             self.sw_chan_en.setAccent(col)
             self.sw_chan_en.setChecked(bool(data.get("globalEnableState", True)), emit=False)
-            self.btn_chan_preset.setText(f"Preset: {row['name']}  ({len(all_cfgs)}) ▾")
+            mod_suffix = " *" if row.get("isModified") else ""
+            self.btn_chan_preset.setText(f"Preset: {row['name']}{mod_suffix}  ({len(all_cfgs)}) ▾")
             self.btn_chan_fav.setText("★" if row.get("isFavorite") else "☆")
             self._render_quick_preset_chips(role, row["id"])
 
@@ -1461,10 +1506,7 @@ class OpenSonarQtApp:
             return
         self._pending_save_role = self.active_role
         row = self._current_cfg_row()
-        if self.active_role == VirtualAudioDevice.CHAT_CAPTURE.value:
-            self.audio.capture_dsp.update_config(row["data"])
-        elif self.active_role in self.audio.render_dsps:
-            self.audio.render_dsps[self.active_role].update_config(row["data"])
+        self.audio.sync_role_dsp(self.active_role, row["data"])
         self._save_timer.start()
 
     def _flush_config_save(self) -> None:
@@ -1475,9 +1517,11 @@ class OpenSonarQtApp:
         row = self.selected_configs.get(role)
         if not row:
             return
-        updated = self.store.update_config(row["id"], row["data"])
+        updated = self.store.save_active_config_data(role, row["data"])
         if updated:
-            self.selected_configs[role] = updated
+            row["isModified"] = bool(updated.get("isModified", False))
+            row["updatedAt"] = updated.get("updatedAt", row.get("updatedAt"))
+            self._sync_preset_modified_label(role)
 
     def _set_cfg_val(self, key: str, val: float) -> None:
         if self._suppress_ui:
@@ -1516,10 +1560,12 @@ class OpenSonarQtApp:
         row = self.selected_configs[VirtualAudioDevice.CHAT_CAPTURE.value]
         data = row["data"]
         all_cfgs = self.store.list_configs(VirtualAudioDevice.CHAT_CAPTURE.value)
+        self._role_preset_counts[VirtualAudioDevice.CHAT_CAPTURE.value] = len(all_cfgs)
         self._suppress_ui = True
         try:
             self.sw_mic_en.setChecked(bool(data.get("globalEnableState", True)), emit=False)
-            self.btn_mic_preset.setText(f"Mic Preset: {row['name']} ({len(all_cfgs)}) ▾")
+            mod_suffix = " *" if row.get("isModified") else ""
+            self.btn_mic_preset.setText(f"Mic Preset: {row['name']}{mod_suffix} ({len(all_cfgs)}) ▾")
             for mkey, (sw, sl) in self._mic_controls.items():
                 st = data.get(mkey, {})
                 sw.setChecked(bool(st.get("enabled", False)), emit=False)
@@ -1553,24 +1599,52 @@ class OpenSonarQtApp:
         self.selected_configs[VirtualAudioDevice.CHAT_CAPTURE.value]["data"]["acousticEchoCancelingState"] = bool(enabled)
         self._schedule_config_save()
 
+    def _sync_mic_studio_buttons(self) -> None:
+        rec_txt = "■  1. Stop Recording" if self.audio._mic_recording else "●  1. Record 6s Sample"
+        if self.btn_mic_rec.text() != rec_txt:
+            self.btn_mic_rec.setText(rec_txt)
+        play_txt = "■  2. Stop Loop" if self.audio._mic_playback_active else "▶  2. Play Recording Loop"
+        if self.btn_mic_play.text() != play_txt:
+            self.btn_mic_play.setText(play_txt)
+        mon_txt = "Live Sidetone Monitor: ON" if self.audio._mic_monitoring else "Live Sidetone Monitor: OFF"
+        if self.btn_mic_mon.text() != mon_txt:
+            self.btn_mic_mon.setText(mon_txt)
+
     def _toggle_mic_monitor(self) -> None:
         if self.audio._mic_monitoring:
             self.audio.stop_mic_test()
-            self.btn_mic_mon.setText("Live Sidetone Monitor: OFF")
         else:
             res = self.audio.set_mic_monitoring(True)
-            if res.get("monitoring"):
-                self.btn_mic_mon.setText("Live Sidetone Monitor: ON")
-            else:
+            if not res.get("monitoring"):
                 self.show_toast(res.get("error") or "Mic monitor unavailable")
+        self._sync_mic_studio_buttons()
 
     def _toggle_mic_record(self) -> None:
+        if self.audio._mic_recording:
+            res = self.audio.stop_mic_record_only()
+            self._sync_mic_studio_buttons()
+            self.show_toast(
+                f"Recorded {res.get('durationSec', 0)}s sample — click Play Recording Loop"
+                if res.get("hasRecording")
+                else "Stopped microphone recording"
+            )
+            return
         res = self.audio.start_mic_record(6.0)
+        self._sync_mic_studio_buttons()
         self.show_toast("Recording 6s microphone sample..." if res.get("recording") else (res.get("error") or "Mic record failed"))
 
     def _play_mic_recording(self) -> None:
+        if self.audio._mic_playback_active:
+            self.audio.stop_mic_test()
+            self._sync_mic_studio_buttons()
+            self.show_toast("Stopped microphone loop")
+            return
         res = self.audio.stop_mic_record_and_play(bypass=self._mic_rec_bypass)
-        self.show_toast(f"Playing {res.get('durationSec', 0)}s loop" if res.get("playing") else "Record a sample first")
+        self._sync_mic_studio_buttons()
+        if res.get("playing"):
+            self.show_toast(f"Playing {res.get('durationSec', 0)}s loop")
+        else:
+            self.show_toast(res.get("error") or "Record a sample first")
 
     def _on_mic_ab_changed(self, mode: str) -> None:
         self._mic_rec_bypass = mode == "raw"
@@ -1578,38 +1652,67 @@ class OpenSonarQtApp:
 
     # ------------------------------------------------------------------ Presets & Export
     def _activate_preset_id(self, cid: str) -> None:
-        if self._save_timer.isActive():
-            self._flush_config_save()
         role = self.active_role
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+            if self._pending_save_role and self._pending_save_role != role:
+                self._flush_config_save()
+            else:
+                self._pending_save_role = None
         row = self.store.select_config(cid)
         if row:
-            self.selected_configs[role] = row
+            target_role = row["vad"]
+            self.selected_configs[target_role] = row
             self.audio.sync_dsps_from_store()
-            if role == VirtualAudioDevice.CHAT_CAPTURE.value:
+            if target_role in self.classic_faders:
+                self.classic_faders[target_role].setPresetName(row["name"])
+            if target_role == VirtualAudioDevice.CHAT_CAPTURE.value:
                 self.render_mic_view()
-            else:
+            elif target_role == self.active_role:
                 self.render_channel_view()
             self.show_toast(f"Preset applied: {row['name']}")
 
     def _open_preset_modal(self) -> None:
+        if self._save_timer.isActive():
+            self._flush_config_save()
         role = self.active_role
         configs = self.store.list_configs(role)
-        sel_id = self.selected_configs[role]["id"]
+        sel_row = self.selected_configs[role]
+        sel_id = sel_row["id"]
+        sel_mod = bool(sel_row.get("isModified", False))
 
         def _on_fav(cid: str) -> None:
             cur = next((c for c in self.store.list_configs(role) if c["id"] == cid), None)
             if cur:
                 self.store.set_favorite(cid, not bool(cur.get("isFavorite")))
-                dlg.update_configs(self.store.list_configs(role), self.selected_configs[role]["id"])
-                if role != VirtualAudioDevice.CHAT_CAPTURE.value:
-                    self.selected_configs[role] = self.store.get_selected_configs()[role]
+                self.selected_configs = self.store.get_selected_configs()
+                cur_sel = self.selected_configs[role]
+                dlg.update_configs(
+                    self.store.list_configs(role),
+                    cur_sel["id"],
+                    selected_modified=bool(cur_sel.get("isModified", False)),
+                )
+                if role == VirtualAudioDevice.CHAT_CAPTURE.value:
+                    self.render_mic_view()
+                else:
                     self.render_channel_view()
 
         def _on_del(cid: str) -> None:
             if self.store.delete_config(cid):
                 self.selected_configs = self.store.get_selected_configs()
                 self.audio.sync_dsps_from_store()
-                dlg.update_configs(self.store.list_configs(role), self.selected_configs[role]["id"])
+                if role in self.classic_faders and role in self.selected_configs:
+                    self.classic_faders[role].setPresetName(self.selected_configs[role]["name"])
+                if role == VirtualAudioDevice.CHAT_CAPTURE.value:
+                    self.render_mic_view()
+                else:
+                    self.render_channel_view()
+                cur_sel = self.selected_configs[role]
+                dlg.update_configs(
+                    self.store.list_configs(role),
+                    cur_sel["id"],
+                    selected_modified=bool(cur_sel.get("isModified", False)),
+                )
                 self.show_toast("Deleted custom preset")
 
         dlg = PresetBrowserDialog(
@@ -1621,14 +1724,18 @@ class OpenSonarQtApp:
             on_select=self._activate_preset_id,
             on_toggle_fav=_on_fav,
             on_delete=_on_del,
+            selected_modified=sel_mod,
         )
         dlg.exec()
 
     def _toggle_current_favorite(self) -> None:
+        if self._save_timer.isActive():
+            self._flush_config_save()
         row = self._current_cfg_row()
         upd = self.store.set_favorite(row["id"], not bool(row.get("isFavorite")))
         if upd:
-            self.selected_configs[self.active_role] = upd
+            row["isFavorite"] = bool(upd.get("isFavorite"))
+            row["favoritePosition"] = int(upd.get("favoritePosition", -1))
             self.render_channel_view()
 
     def _save_preset_copy(self) -> None:
@@ -1641,6 +1748,8 @@ class OpenSonarQtApp:
         created = self.store.create_config(name=name, vad=self.active_role, data=row["data"], select=True)
         self.selected_configs[self.active_role] = created
         self.audio.sync_dsps_from_store()
+        if self.active_role in self.classic_faders:
+            self.classic_faders[self.active_role].setPresetName(created["name"])
         if self.active_role == VirtualAudioDevice.CHAT_CAPTURE.value:
             self.render_mic_view()
         else:
@@ -1657,6 +1766,8 @@ class OpenSonarQtApp:
             self.show_toast(f"Exported -> {Path(path).name}")
 
     def _import_preset(self) -> None:
+        if self._save_timer.isActive():
+            self._flush_config_save()
         path, _ = QFileDialog.getOpenFileName(self.root, "Import Sonar Preset", "", "JSON files (*.json)")
         if not path:
             return
@@ -1666,6 +1777,8 @@ class OpenSonarQtApp:
             created = self.store.create_config(name=name, vad=vad, data=cfg_data, select=True)
             self.selected_configs[vad] = created
             self.audio.sync_dsps_from_store()
+            if vad in self.classic_faders:
+                self.classic_faders[vad].setPresetName(created["name"])
             self.switch_tab(vad if vad in {k for k, *_ in SONAR_TABS} else self.active_tab)
             self.show_toast(f"Imported preset: {created['name']}")
         except Exception as exc:
@@ -1679,12 +1792,6 @@ class OpenSonarQtApp:
         self.show_toast(f"Exported PipeWire filter-chain: {out_path}")
 
     # ------------------------------------------------------------------ Device / Virtual Sinks / Audition
-    def _on_select_device_label(self, flow: str, label: str) -> None:
-        mapping = self._capture_id_by_label if flow == "capture" else self._render_id_by_label
-        did = mapping.get(label, "")
-        if did:
-            self._on_select_device_id(flow, did)
-
     def _on_chan_device_combo(self, idx: int) -> None:
         if self._suppress_ui or idx < 0:
             return
@@ -1735,7 +1842,7 @@ class OpenSonarQtApp:
         self.show_toast("Updated Backup Device Switch priority & exclusions")
 
     def _set_os_default_output(self) -> None:
-        did = self.store.get_kv("SELECTED_OUTPUT_DEVICE", "")
+        did = self.store.get_kv("SELECTED_OUTPUT_DEVICE", "") or (self.audio._default_physical_device("render") or "")
         if not did:
             self.show_toast("Select a playback device first")
             return
@@ -1783,12 +1890,19 @@ class OpenSonarQtApp:
 
     # ------------------------------------------------------------------ Meters, Live Activity & Lifecycle
     def _activity_poll_loop(self) -> None:
-        while not self._closed:
+        while not self._closed and not self._activity_stop.is_set():
+            if not self._ui_visible_event.wait(timeout=1.0):
+                continue
+            if self._closed or self._activity_stop.is_set():
+                break
             if self._ui_visible:
                 try:
+                    with self._activity_lock:
+                        sess_snap = list(self._activity_sessions_snap)
+                        tab_snap = self._activity_tab_snap
                     self._pulse_meter.sync_targets(
-                        self.sessions,
-                        include_mic=(self.active_tab == VirtualAudioDevice.CHAT_CAPTURE.value),
+                        sess_snap,
+                        include_mic=(tab_snap == VirtualAudioDevice.CHAT_CAPTURE.value),
                     )
                     act = self.audio.backend.get_active_audio_activity()
                     ch = dict(act.get("channels") or {})
@@ -1798,8 +1912,7 @@ class OpenSonarQtApp:
                         self._live_sessions = sess
                 except Exception:
                     pass
-            wait_s = 0.25 if self._ui_visible else 0.75
-            if self._activity_stop.wait(wait_s):
+            if self._activity_stop.wait(0.25):
                 break
 
     def _tick_animations(self) -> None:
@@ -1903,6 +2016,7 @@ class OpenSonarQtApp:
             for (_bus, rk), fader in self.stream_faders.items():
                 fader.set_meter(float(meters.get(rk, 0.0)))
         if self.active_tab == "chatCapture":
+            self._sync_mic_studio_buttons()
             self.meter_mic_raw.setLevel(float(meters.get("chatCapture", 0.0)))
             self.meter_mic_proc.setLevel(float(meters.get("micProcessed", 0.0)))
 
@@ -1911,6 +2025,7 @@ class OpenSonarQtApp:
 
     def hide_to_background(self) -> None:
         self._ui_visible = False
+        self._ui_visible_event.clear()
         self._pulse_meter.pause()
         self._meter_timer.stop()
         self._anim_timer.stop()
@@ -1944,6 +2059,7 @@ class OpenSonarQtApp:
         if self._closed:
             return
         self._ui_visible = True
+        self._ui_visible_event.set()
         self._pulse_meter.start()
         self._pulse_meter.sync_targets(
             self.sessions,
@@ -1986,6 +2102,9 @@ class OpenSonarQtApp:
         self._force_quit = True
         self._ui_visible = False
         self._activity_stop.set()
+        self._ui_visible_event.set()
+        if self._activity_thread.is_alive():
+            self._activity_thread.join(timeout=1.5)
         self._pulse_meter.shutdown()
         self._meter_timer.stop()
         self._anim_timer.stop()
@@ -2012,6 +2131,7 @@ class OpenSonarQtApp:
             self.hide_to_background()
         else:
             self._ui_visible = True
+            self._ui_visible_event.set()
             self._pulse_meter.start()
             self._pulse_meter.sync_targets(
                 self.sessions,

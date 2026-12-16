@@ -1,12 +1,14 @@
 """Unit tests for Linux PipeWire / PulseAudio backend (mocked pactl)."""
 
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
-from opensonar import backend_linux
+from opensonar import backend_linux, pulse_dsp, pulse_meter
 from opensonar.models import default_render_config
 
 
@@ -522,6 +524,128 @@ class TestLinuxBackend(unittest.TestCase):
             self.assertTrue(be.ensure_physical_sink_unity("bluez_output.olike"))
             self.assertIn(("wpctl", ["set-volume", "108", "1.000"]), wp_calls)
             self.assertIn(("wpctl", ["set-mute", "108", "0"]), wp_calls)
+
+    def test_special_char_device_names_escaped_and_loopback_module_cleanup(self):
+        pactl_calls = []
+        next_mid = {"id": 200}
+
+        def fake_pactl(args, timeout=3.0):
+            pactl_calls.append(args)
+            if args[:2] == ["load-module", "module-loopback"]:
+                next_mid["id"] += 1
+                return 0, f"{next_mid['id']}\n"
+            return 0, ""
+
+        be = backend_linux.LinuxAudioBackend()
+        with patch("shutil.which", side_effect=lambda c: "/usr/bin/pactl" if c == "pactl" else None), patch.object(
+            backend_linux, "_run_pactl", side_effect=fake_pactl
+        ):
+            sink_with_spaces = 'alsa_output.usb-"Pro DAC" Stereo'
+            self.assertTrue(be.route_virtual_channel_to_device("game", sink_with_spaces))
+            self.assertEqual(len(be._module_ids), 1)
+            lb_call = [c for c in pactl_calls if c[:2] == ["load-module", "module-loopback"]][-1]
+            self.assertIn('sink="alsa_output.usb-\\"Pro DAC\\" Stereo"', lb_call)
+
+            # Re-routing unloads previous module and removes its ID from _module_ids (no leak)
+            self.assertTrue(be.route_virtual_channel_to_device("game", "alsa_output.speakers"))
+            self.assertEqual(len(be._module_ids), 1)
+            be.clear_direct_bypass_links({"game"})
+            self.assertEqual(be._module_ids, [])
+
+    def test_malformed_pipewire_pid_and_sounddevice_direction_matching(self):
+        fake_sd_devs = [
+            {"name": "Arctis Nova USB", "max_input_channels": 1, "max_output_channels": 0},
+            {"name": "Arctis Nova USB", "max_input_channels": 0, "max_output_channels": 2},
+        ]
+
+        def fake_pactl(args, timeout=3.0):
+            if args == ["info"]:
+                return 0, "Default Sink: alsa_out.nova\nDefault Source: alsa_in.nova\n"
+            if args == ["-f", "json", "list", "sinks"]:
+                return 0, json.dumps([{"index": 1, "name": "alsa_out.nova", "description": "Arctis Nova USB"}])
+            if args == ["-f", "json", "list", "sources"]:
+                return 0, json.dumps([{"index": 2, "name": "alsa_in.nova", "description": "Arctis Nova USB"}])
+            if args == ["-f", "json", "list", "sink-inputs"]:
+                return 0, json.dumps([
+                    {
+                        "index": 55,
+                        "sink": 1,
+                        "mute": False,
+                        "volume": {"front-left": {"value_percent": "100%"}},
+                        "properties": {"application.name": "FlatpakGame", "application.process.id": "non_numeric_pid"},
+                    }
+                ])
+            return 0, ""
+
+        fake_sd = MagicMock()
+        fake_sd.query_devices.return_value = fake_sd_devs
+
+        be = backend_linux.LinuxAudioBackend()
+        with patch("shutil.which", side_effect=lambda c: "/usr/bin/pactl" if c == "pactl" else None), patch.object(
+            backend_linux, "_run_pactl", side_effect=fake_pactl
+        ), patch.object(backend_linux, "_HAS_SD", True), patch.object(backend_linux, "sd", fake_sd, create=True):
+            devs = be.list_devices()
+            by_flow = {d.data_flow: d for d in devs}
+            self.assertEqual(by_flow["capture"].backend_index, 0)
+            self.assertEqual(by_flow["render"].backend_index, 1)
+
+            sessions = be.list_sessions()
+            self.assertEqual(len(sessions), 1)
+            self.assertEqual(sessions[0]["pid"], 0)
+
+    def test_filter_chain_respects_xdg_config_home_tone_stages_and_empty_eq_passthrough(self):
+        be = backend_linux.LinuxAudioBackend()
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
+                # 1) Disabled EQ still produces a valid loadable PipeWire copy node
+                cfg_off = default_render_config()
+                cfg_off["globalEnableState"] = False
+                p_off = be.write_pipewire_filter_chain(cfg_off, role="../game")
+                self.assertTrue(str(p_off).startswith(tmp))
+                self.assertIn("label = copy", p_off.read_text(encoding="utf-8"))
+
+                # 2) Bandpass + Tone Enhancers included cleanly
+                cfg_on = default_render_config()
+                cfg_on["parametricEQ"]["filter1"]["type"] = "bandPassPeakQ"
+                cfg_on["bassBoostState"] = {"enabled": True, "value": 5.0}
+                p_on = be.write_pipewire_filter_chain(cfg_on, role="game")
+                txt_on = p_on.read_text(encoding="utf-8")
+                self.assertIn("bq_bandpass", txt_on)
+                self.assertIn("tone_bass", txt_on)
+
+    def test_pulse_meter_restarts_cleanly_after_shutdown_and_capture_bridge_reaps_pw_cat(self):
+        pm = pulse_meter.PulsePeakMeter()
+        pm._started = True
+        pm._ctx_failed = True
+        pm._closed = False
+        with patch.object(pm, "start", return_value=True) as mock_start:
+            pm._restart_if_dead()
+            self.assertFalse(pm._started)
+            mock_start.assert_called_once()
+
+        # _CaptureChannelBridge stops and reaps pw-cat if pw-link times out / fails
+        fake_bridge = MagicMock()
+        fake_bridge._lp = MagicMock()
+        fake_bridge._ml = 1
+        fake_bridge._ctx = 1
+        fake_bridge._make_proplist.return_value = None
+        fake_bridge._lp.pa_stream_new_with_proplist.return_value = 99
+        fake_bridge._lp.pa_stream_connect_record.return_value = 0
+
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.wait.side_effect = [subprocess.TimeoutExpired(cmd="pw-cat", timeout=1.0), 0]
+
+        cpipe = pulse_dsp._CaptureChannelBridge(fake_bridge, "alsa_input.mic", MagicMock())
+        with patch("shutil.which", return_value="/usr/bin/pw-cat"), patch(
+            "subprocess.Popen", return_value=fake_proc
+        ), patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="pw-link", timeout=1.5)), patch(
+            "time.monotonic", side_effect=[0.0, 0.5, 2.5]
+        ):
+            self.assertFalse(cpipe.start())
+            fake_proc.terminate.assert_called_once()
+            fake_proc.kill.assert_called_once()
+            self.assertEqual(fake_proc.wait.call_count, 2)
 
 
 if __name__ == "__main__":

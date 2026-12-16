@@ -35,15 +35,30 @@ logger = logging.getLogger("opensonar.audio")
 class AudioManager:
     """Coordinates DSP processors, virtual audio bridge, sample auditioning, mic test, meters, and fallback."""
 
-    def __init__(self, store: SonarStore, sample_rate: int = 48000) -> None:
+    def __init__(
+        self,
+        store: SonarStore,
+        sample_rate: int = 48000,
+        backend: LinuxAudioBackend | None = None,
+        dsp_bridge: PulseDSPBridge | None = None,
+        read_only: bool = False,
+    ) -> None:
         self.store = store
         self.sample_rate = sample_rate
-        self.backend = LinuxAudioBackend()
+        self.read_only = bool(read_only)
+        self.backend = backend if backend is not None else LinuxAudioBackend()
+
+        if not self.store.get_bool("IS_FALLBACK_ON_REBOOT_ENABLED", True):
+            self.store.set_kv_many({"FALLBACK_DEVICES_RENDER": [], "FALLBACK_DEVICES_CAPTURE": []})
 
         self.render_dsps: dict[str, RenderDSPProcessor] = {
             r.value: RenderDSPProcessor(sample_rate) for r in PLAYBACK_ROLES
         }
         self.capture_dsp = CaptureDSPProcessor(sample_rate)
+        self._audition_render_dsps: dict[str, RenderDSPProcessor] = {
+            r.value: RenderDSPProcessor(sample_rate) for r in PLAYBACK_ROLES
+        }
+        self._audition_capture_dsp = CaptureDSPProcessor(sample_rate)
 
         self._lock = threading.RLock()
         self._sample_stream: Any = None
@@ -74,11 +89,15 @@ class AudioManager:
         self._meter_listeners: list[Callable[[dict[str, Any]], None]] = []
         self._device_listeners: list[Callable[[dict[str, Any]], None]] = []
 
-        self._dsp_bridge = PulseDSPBridge(
-            self.render_dsps,
-            self.capture_dsp,
-            on_meter=self._on_dsp_meter,
-            on_topology_event=self._on_dsp_topology_event,
+        self._dsp_bridge = (
+            dsp_bridge
+            if dsp_bridge is not None
+            else PulseDSPBridge(
+                self.render_dsps,
+                self.capture_dsp,
+                on_meter=self._on_dsp_meter,
+                on_topology_event=self._on_dsp_topology_event,
+            )
         )
         self._pulse_audition = PulseStreamHelper()
         self._mic_mon_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=8)
@@ -116,8 +135,10 @@ class AudioManager:
         self._vol_event.set()
         if self._fallback_thread.is_alive():
             self._fallback_thread.join(timeout=2.0)
+        if self._vol_thread.is_alive():
+            self._vol_thread.join(timeout=2.0)
         with self._sync_lock:
-            self.stop_virtual_bridge(restore_passthrough=True)
+            self.stop_virtual_bridge(restore_passthrough=not self.read_only, _query_status=False)
         self.stop_sample()
         self.stop_mic_test()
         self._pulse_audition.shutdown()
@@ -188,34 +209,90 @@ class AudioManager:
             data = cfg_row["data"]
             if vad == VirtualAudioDevice.CHAT_CAPTURE.value:
                 self.capture_dsp.update_config(data)
+                self._audition_capture_dsp.update_config(data)
             elif vad in self.render_dsps:
                 self.render_dsps[vad].update_config(data)
+                self._audition_render_dsps[vad].update_config(data)
+
+    def sync_role_dsp(self, role: str, data: dict[str, Any]) -> None:
+        if role == VirtualAudioDevice.CHAT_CAPTURE.value:
+            self.capture_dsp.update_config(data)
+            self._audition_capture_dsp.update_config(data)
+        elif role in self.render_dsps:
+            self.render_dsps[role].update_config(data)
+            self._audition_render_dsps[role].update_config(data)
 
     def _effective_channel_gain(self, role: str) -> float:
         vols = self.store.get_volume_snapshot()
         mode = vols["mode"]
+        is_mic = role == VirtualAudioDevice.CHAT_CAPTURE.value
         balance = float(vols["chatMix"])
         g_cm, c_cm = chatmix_gains(balance)
         cm_scale = g_cm if role == VirtualAudioDevice.GAME.value else (c_cm if role == VirtualAudioDevice.CHAT_RENDER.value else 1.0)
 
         if mode == "stream":
-            bus = vols["stream"]["monitoring"]
+            bus_name = "streaming" if is_mic else "monitoring"
+            bus = vols["stream"][bus_name]
             if bus["master"]["muted"]:
                 return 0.0
             ch = bus["channels"][role]
             if ch["muted"] or not ch["enabled"]:
                 return 0.0
-            return float(bus["master"]["volume"]) * float(ch["volume"]) * cm_scale
+            return float(bus["master"]["volume"]) * float(ch["volume"]) * (1.0 if is_mic else cm_scale)
 
         classic = vols["classic"]
-        if classic["master"]["muted"]:
-            return 0.0
         ch = classic["channels"][role]
         if ch["muted"]:
             return 0.0
+        if is_mic:
+            return float(ch["volume"])
+        if classic["master"]["muted"]:
+            return 0.0
         return float(classic["master"]["volume"]) * float(ch["volume"]) * cm_scale
 
+    def adjust_linked_render_volumes(
+        self,
+        mode: str,
+        changed_role: str,
+        new_vol: float,
+        muted: bool,
+        bus: str = "monitoring",
+    ) -> dict[str, float]:
+        """Persist render channel volume and proportionally link sibling render channels if enabled."""
+        nv = clamp(new_vol, 0.0, 1.0)
+        is_stream = mode == "stream"
+        prefix_fn = (lambda rk: f"STREAM_{bus}_{rk}") if is_stream else (lambda rk: f"CLASSIC_{rk}")
+        p_main = prefix_fn(changed_role)
+        updates: dict[str, str] = {
+            f"{p_main}_VOLUME": f"{nv:.3f}",
+            f"{p_main}_MUTE": "true" if muted else "false",
+        }
+        out_vols: dict[str, float] = {changed_role: nv}
+
+        playback_keys = {r.value for r in PLAYBACK_ROLES}
+        if changed_role in playback_keys and self.store.get_bool("IS_RENDER_LINK_ALL_ENABLED", False):
+            old_vol = clamp(self.store.get_float(f"{p_main}_VOLUME", 1.0), 0.0, 1.0)
+            delta = nv - old_vol
+            for r in PLAYBACK_ROLES:
+                rk = r.value
+                if rk == changed_role:
+                    continue
+                pk = prefix_fn(rk)
+                cur_other = clamp(self.store.get_float(f"{pk}_VOLUME", 1.0), 0.0, 1.0)
+                if old_vol > 0.03 and cur_other > 0.0:
+                    linked = clamp(cur_other * (nv / old_vol), 0.0, 1.0)
+                else:
+                    linked = clamp(cur_other + delta, 0.0, 1.0)
+                updates[f"{pk}_VOLUME"] = f"{linked:.3f}"
+                out_vols[rk] = round(linked, 3)
+
+        self.store.set_kv_many(updates)
+        self.queue_channel_volume({})
+        return out_vols
+
     def apply_os_volumes(self) -> None:
+        if self.read_only:
+            return
         for role in ALL_ROLES:
             g = self._effective_channel_gain(role.value)
             if role.value in self.render_dsps:
@@ -253,12 +330,13 @@ class AudioManager:
                 do_apply = self._vol_apply_needed
                 self._vol_apply_needed = False
             try:
-                for k, v in kvs.items():
-                    self.store.set_kv(k, v)
-                if do_apply:
+                if kvs:
+                    self.store.set_kv_many(kvs)
+                if do_apply and not self.read_only:
                     self.apply_os_volumes()
-                for sid, vol in sess.items():
-                    self.backend.set_session_volume(sid, volume=vol)
+                if not self.read_only:
+                    for sid, vol in sess.items():
+                        self.backend.set_session_volume(sid, volume=vol)
             except Exception as exc:
                 logger.debug("Async volume apply error: %s", exc)
 
@@ -408,6 +486,8 @@ class AudioManager:
         register_settle: bool = False,
         sink_volumes: dict[str, tuple[float, bool]] | None = None,
     ) -> None:
+        if self.read_only:
+            return
         now = time.monotonic()
         seen: set[str] = set()
         for raw_name in sink_names:
@@ -431,6 +511,8 @@ class AudioManager:
         else:
             mapping.pop(role, None)
         self.store.set_kv("CHANNEL_PHYSICAL_DEVICES", mapping)
+        if self.read_only:
+            return self.get_virtual_status()
         eff = self.get_effective_channel_target(role)
         if eff:
             if role != VirtualAudioDevice.CHAT_CAPTURE.value:
@@ -450,8 +532,9 @@ class AudioManager:
         bindings = self.store.get_json("VIRTUAL_BINDINGS", {})
         info = self.backend.discover_virtual_channels(bindings)
         custom_map = self.get_channel_physical_devices()
-        default_out = self._default_physical_device("render") or ""
-        default_in = self._default_physical_device("capture") or ""
+        phys_devs = self.backend.list_devices(include_virtual=False)
+        default_out = self._default_physical_device("render", devs=phys_devs) or ""
+        default_in = self._default_physical_device("capture", devs=phys_devs) or ""
         for rk, ch in info.get("channels", {}).items():
             custom = custom_map.get(rk, "")
             fallback = default_in if rk == VirtualAudioDevice.CHAT_CAPTURE.value else default_out
@@ -466,6 +549,8 @@ class AudioManager:
 
     def start_virtual_bridge(self) -> dict[str, Any]:
         """Create Linux PipeWire / PulseAudio virtual sinks & mic, start live DSP bridge, and sync volumes."""
+        if self.read_only:
+            return self.get_virtual_status()
         with self._sync_lock:
             self.stop_virtual_bridge(restore_passthrough=False)
             self._bridge_requested = True
@@ -521,7 +606,7 @@ class AudioManager:
             self._emit_meters()
             return self.get_virtual_status()
 
-    def stop_virtual_bridge(self, restore_passthrough: bool = False) -> dict[str, Any]:
+    def stop_virtual_bridge(self, restore_passthrough: bool = False, *, _query_status: bool = True) -> dict[str, Any]:
         with self._sync_lock:
             if restore_passthrough:
                 self._bridge_requested = False
@@ -530,7 +615,7 @@ class AudioManager:
             self._bridge_active = False
             self._dsp_managed_roles.clear()
             self._dsp_bridge.stop()
-            if restore_passthrough and was_active and managed:
+            if restore_passthrough and not self.read_only and was_active and managed:
                 try:
                     self.backend.set_virtual_sink_monitor_volumes(True)
                     for role in managed:
@@ -539,11 +624,12 @@ class AudioManager:
                             self.backend.route_virtual_channel_to_device(role, eff)
                 except Exception as exc:
                     logger.debug("Restore passthrough links error: %s", exc)
-            for r in ALL_ROLES:
-                self._meters[r.value] = 0.0
-            self._meters["master"] = 0.0
+            with self._lock:
+                for r in ALL_ROLES:
+                    self._meters[r.value] = 0.0
+                self._meters["master"] = 0.0
             self._emit_meters()
-            return self.get_virtual_status()
+            return self.get_virtual_status() if _query_status else {"bridgeActive": False, "channels": {}}
 
     def _build_ui_sig(
         self,
@@ -625,13 +711,23 @@ class AudioManager:
             except Exception as exc:
                 logger.debug("Baseline refresh error: %s", exc)
 
+    def _report_audition_meters(self, updates: dict[str, float]) -> None:
+        now = time.monotonic()
+        with self._lock:
+            for k, v in updates.items():
+                self._meters[k] = round(clamp(v, 0.0, 1.0), 4)
+            if now - self._meter_emit_ts < 0.04:
+                return
+            self._meter_emit_ts = now
+        self._emit_meters()
+
     def _render_sample_block(self, frames: int) -> np.ndarray:
         with self._lock:
             buf = self._sample_buf
             pos = self._sample_pos
             s_role = self._sample_role
             byp = self._sample_bypass
-        if buf is None:
+        if buf is None or len(buf) == 0:
             return np.zeros((frames, 2), dtype=np.float32)
         end = pos + frames
         if end <= len(buf):
@@ -649,15 +745,15 @@ class AudioManager:
         if byp:
             proc = (chunk * gain).astype(np.float32)
         elif s_role == VirtualAudioDevice.CHAT_CAPTURE.value:
-            mono = self.capture_dsp.process(chunk, gain_scale=gain)
+            mono = self._audition_capture_dsp.process(chunk, gain_scale=gain)
             proc = np.column_stack([mono, mono])
         else:
-            proc = self.render_dsps.get(s_role, self.render_dsps["game"]).process(chunk, gain_scale=gain)
+            aud_dsp = self._audition_render_dsps.get(s_role, self._audition_render_dsps["game"])
+            proc = aud_dsp.process(chunk, gain_scale=gain)
 
-        rms = float(np.sqrt(np.mean(proc * proc)))
-        self._meters[s_role] = round(clamp(rms * 2.2, 0.0, 1.0), 4)
-        self._meters["master"] = self._meters[s_role]
-        self._emit_meters()
+        rms = float(np.sqrt(np.mean(proc * proc))) if proc.size else 0.0
+        scaled = clamp(rms * 2.2, 0.0, 1.0)
+        self._report_audition_meters({s_role: scaled, "master": scaled})
         return proc[:, :2]
 
     def play_sample(self, role: str, sample_id: str, bypass: bool = False) -> dict[str, Any]:
@@ -730,13 +826,14 @@ class AudioManager:
                 def _duplex(indata: np.ndarray, outdata: np.ndarray, _frames: int, _ti: Any, _st: Any) -> None:
                     gain = self._effective_channel_gain(VirtualAudioDevice.CHAT_CAPTURE.value)
                     raw_rms = float(np.sqrt(np.mean(indata * indata)))
-                    proc = self.capture_dsp.process(indata, gain_scale=gain)
+                    proc = self._audition_capture_dsp.process(indata, gain_scale=gain)
                     proc_rms = float(np.sqrt(np.mean(proc * proc)))
                     outdata[:, 0] = proc
                     outdata[:, 1] = proc
-                    self._meters[VirtualAudioDevice.CHAT_CAPTURE.value] = round(clamp(raw_rms * 3.0, 0.0, 1.0), 4)
-                    self._meters["micProcessed"] = round(clamp(proc_rms * 3.0, 0.0, 1.0), 4)
-                    self._emit_meters()
+                    self._report_audition_meters({
+                        VirtualAudioDevice.CHAT_CAPTURE.value: raw_rms * 3.0,
+                        "micProcessed": proc_rms * 3.0,
+                    })
 
                 self._mic_monitoring = True
                 self._mic_stream = sd.Stream(
@@ -787,11 +884,12 @@ class AudioManager:
                 seg = seg[:frames]
             gain = self._effective_channel_gain(VirtualAudioDevice.CHAT_CAPTURE.value)
             raw_rms = float(np.sqrt(np.mean(seg * seg)))
-            proc = self.capture_dsp.process(seg, gain_scale=gain)
+            proc = self._audition_capture_dsp.process(seg, gain_scale=gain)
             proc_rms = float(np.sqrt(np.mean(proc * proc)))
-            self._meters[VirtualAudioDevice.CHAT_CAPTURE.value] = round(clamp(raw_rms * 3.0, 0.0, 1.0), 4)
-            self._meters["micProcessed"] = round(clamp(proc_rms * 3.0, 0.0, 1.0), 4)
-            self._emit_meters()
+            self._report_audition_meters({
+                VirtualAudioDevice.CHAT_CAPTURE.value: raw_rms * 3.0,
+                "micProcessed": proc_rms * 3.0,
+            })
             return np.column_stack([proc, proc])
 
         ok_in = self._pulse_audition.open_input("mic_mon_in", in_dev, 1, self.sample_rate, _in_cb)
@@ -803,6 +901,32 @@ class AudioManager:
         self._pulse_audition.close_stream("mic_mon_out")
         return {"monitoring": False, "error": "PulseAudio mic monitor unavailable"}
 
+    def _close_mic_record_input(self) -> None:
+        self._pulse_audition.close_stream("mic_rec")
+        with self._lock:
+            self._mic_recording = False
+            stream = self._mic_stream if not self._mic_playback_active and not self._mic_monitoring else None
+            if stream is not None:
+                self._mic_stream = None
+            self._meters[VirtualAudioDevice.CHAT_CAPTURE.value] = 0.0
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+        self._emit_meters()
+
+    def stop_mic_record_only(self) -> dict[str, Any]:
+        self._close_mic_record_input()
+        with self._lock:
+            total = sum(len(c) for c in self._mic_recorded_chunks)
+        return {
+            "recording": False,
+            "hasRecording": total > 0,
+            "durationSec": round(total / max(1, self.sample_rate), 2),
+        }
+
     def start_mic_record(self, max_seconds: float = 6.0) -> dict[str, Any]:
         self.stop_mic_test()
         max_samples = int(max_seconds * self.sample_rate)
@@ -811,16 +935,19 @@ class AudioManager:
             self._mic_recorded_chunks = []
 
         def _push_chunk(mono: np.ndarray) -> None:
+            finished = False
             with self._lock:
                 if not self._mic_recording:
                     return
                 self._mic_recorded_chunks.append(mono.copy())
                 total = sum(len(c) for c in self._mic_recorded_chunks)
                 raw_rms = float(np.sqrt(np.mean(mono * mono)))
-                self._meters[VirtualAudioDevice.CHAT_CAPTURE.value] = round(clamp(raw_rms * 3.0, 0.0, 1.0), 4)
                 if total >= max_samples:
                     self._mic_recording = False
-            self._emit_meters()
+                    finished = True
+            self._report_audition_meters({VirtualAudioDevice.CHAT_CAPTURE.value: raw_rms * 3.0})
+            if finished:
+                threading.Thread(target=self._close_mic_record_input, daemon=True).start()
 
         if _HAS_SD:
             in_idx = self._resolve_sd_input_index()
@@ -892,27 +1019,36 @@ class AudioManager:
             with self._lock:
                 self._mic_playback_pos = new_pos
             gain = self._effective_channel_gain(VirtualAudioDevice.CHAT_CAPTURE.value)
-            proc = (seg * gain).astype(np.float32) if byp else self.capture_dsp.process(seg, gain_scale=gain)
-            self._meters["micProcessed"] = round(clamp(float(np.sqrt(np.mean(proc * proc))) * 3.0, 0.0, 1.0), 4)
-            self._emit_meters()
+            proc = (seg * gain).astype(np.float32) if byp else self._audition_capture_dsp.process(seg, gain_scale=gain)
+            proc_rms = float(np.sqrt(np.mean(proc * proc))) if proc.size else 0.0
+            self._report_audition_meters({"micProcessed": proc_rms * 3.0})
             return np.column_stack([proc, proc])
 
         if _HAS_SD:
             out_idx = self._resolve_sd_output_index()
-            self._mic_stream = sd.OutputStream(
-                device=out_idx,
-                samplerate=self.sample_rate,
-                channels=2,
-                blocksize=1024,
-                dtype="float32",
-                callback=lambda outdata, frames, _ti, _st: outdata.__setitem__(slice(None), _render_mic_loop(frames)),
-            )
-            self._mic_stream.start()
+            try:
+                self._mic_stream = sd.OutputStream(
+                    device=out_idx,
+                    samplerate=self.sample_rate,
+                    channels=2,
+                    blocksize=1024,
+                    dtype="float32",
+                    callback=lambda outdata, frames, _ti, _st: outdata.__setitem__(slice(None), _render_mic_loop(frames)),
+                )
+                self._mic_stream.start()
+            except Exception as exc:
+                with self._lock:
+                    self._mic_playback_active = False
+                logger.warning("Mic recording playback failed: %s", exc)
+                return {"playing": False, "hasRecording": True, "error": str(exc)}
         else:
             out_dev = self._default_physical_device("render")
             if out_dev:
                 self._ensure_physical_sinks_unity({out_dev}, register_settle=False)
-            self._pulse_audition.open_output("mic_play", out_dev, 2, self.sample_rate, _render_mic_loop)
+            if not self._pulse_audition.open_output("mic_play", out_dev, 2, self.sample_rate, _render_mic_loop):
+                with self._lock:
+                    self._mic_playback_active = False
+                return {"playing": False, "hasRecording": True, "error": "Audio output unavailable"}
         return {"playing": True, "hasRecording": True, "durationSec": round(len(buf) / self.sample_rate, 2)}
 
     def set_mic_playback_bypass(self, bypass: bool) -> None:

@@ -51,6 +51,7 @@ from .theme import (
     TEXT_PRIMARY,
     TEXT_SECONDARY,
     WARN,
+    best_text_on_gradient,
     color_alpha,
     draw_vector_icon,
     make_icon,
@@ -127,6 +128,7 @@ class ElidedButton(QPushButton):
         self.initStyleOption(opt)
         opt.text = self._full_text
         sz = self.fontMetrics().size(Qt.TextFlag.TextShowMnemonic, self._full_text)
+        sz.setWidth(sz.width() + 12)
         if not opt.icon.isNull():
             sz.setWidth(sz.width() + opt.iconSize.width() + 6)
         return self.style().sizeFromContents(QStyle.ContentsType.CT_PushButton, opt, sz, self)
@@ -150,7 +152,7 @@ class ElidedButton(QPushButton):
         opt = QStyleOptionButton()
         self.initStyleOption(opt)
         cr = self.style().subElementRect(QStyle.SubElement.SE_PushButtonContents, opt, self)
-        avail = cr.width() - 4
+        avail = cr.width() - 1
         if not self.icon().isNull():
             avail -= self.iconSize().width() + 4
         if avail <= 6:
@@ -1653,13 +1655,14 @@ class AppRoutingBoard(QFrame):
             active = cur_ch == ck
             col = ROLE_COLORS.get(ck, "#64748B")
             c1, c2 = role_gradient_pair(ck, col)
+            fg_pill = best_text_on_gradient(c1, c2)
             pb = QPushButton(clbl, card)
             pb.setCursor(Qt.CursorShape.PointingHandCursor)
             pb.setFixedHeight(20)
             pb.setMinimumWidth(0)
             if active:
                 pb.setStyleSheet(
-                    f"QPushButton {{ background-color: {qss_gradient(c1, c2)}; color: #0B0E14; border: none; border-radius: 4px; padding: 1px 4px; font-size: 9px; font-weight: 700; }}"
+                    f"QPushButton {{ background-color: {qss_gradient(c1, c2)}; color: {fg_pill}; border: none; border-radius: 4px; padding: 1px 4px; font-size: 9px; font-weight: 700; }}"
                 )
             else:
                 pb.setStyleSheet(
@@ -1757,13 +1760,14 @@ class _DraggableHeader(QWidget):
         lay.setSpacing(5)
 
         c1, c2 = role_gradient_pair("", badge_color)
+        fg_badge = best_text_on_gradient(c1, c2)
         initial = (display[:1] or "?").upper()
         badge = QLabel(initial, self)
         badge.setFixedSize(20, 20)
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         badge.setFont(ui_font(9, bold=True))
         badge.setStyleSheet(
-            f"background-color: {qss_gradient(c1, c2)}; color: #0B0E14; border-radius: 5px; border: none;"
+            f"background-color: {qss_gradient(c1, c2)}; color: {fg_badge}; border-radius: 5px; border: none;"
         )
         lay.addWidget(badge)
 

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -32,22 +34,31 @@ VIRTUAL_MIC_SINK = "OpenSonar_Mic_Sink"
 VIRTUAL_MIC_SOURCE = "OpenSonar_Mic"
 
 
-def _run_pactl(args: list[str], timeout: float = 3.0) -> tuple[int, str]:
-    pactl = shutil.which("pactl")
-    if not pactl:
-        return 127, ""
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
     try:
-        proc = subprocess.run(
-            [pactl, *args],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        return proc.returncode, proc.stdout
-    except Exception as exc:
-        logger.debug("pactl %s error: %s", args, exc)
-        return 1, ""
+        return int(str(val).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _quote_pa_val(val: str) -> str:
+    """Safely format a PulseAudio module argument value (escaping quotes/spaces/control chars)."""
+    clean = str(val or "").replace("\x00", "").replace("\r", " ").replace("\n", " ").strip()
+    if not clean:
+        return '""'
+    if any(ch.isspace() or ch in ('"', "\\", "'") for ch in clean):
+        escaped = clean.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return clean
+
+
+def _quote_spa_str(val: str) -> str:
+    """Safely quote a PipeWire SPA string literal."""
+    clean = str(val or "").replace("\x00", "").replace("\r", " ").replace("\n", " ").strip()
+    escaped = clean.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
 
 
 def _run_tool(cmd: str, args: list[str], timeout: float = 3.0) -> tuple[int, str]:
@@ -68,6 +79,10 @@ def _run_tool(cmd: str, args: list[str], timeout: float = 3.0) -> tuple[int, str
         return 1, ""
 
 
+def _run_pactl(args: list[str], timeout: float = 3.0) -> tuple[int, str]:
+    return _run_tool("pactl", args, timeout=timeout)
+
+
 _LINUX_ROLE_LABELS = {
     VirtualAudioDevice.GAME.value: "Gaming",
     VirtualAudioDevice.CHAT_RENDER.value: "Chat",
@@ -84,6 +99,14 @@ class LinuxAudioBackend:
     def __init__(self) -> None:
         self._module_ids: list[int] = []
         self._role_loopback_modules: dict[str, list[int]] = {}
+
+    def _unload_role_loopbacks(self, role: str) -> None:
+        for mid in self._role_loopback_modules.pop(role, []):
+            _run_pactl(["unload-module", str(mid)])
+            try:
+                self._module_ids.remove(mid)
+            except ValueError:
+                pass
 
     def _pactl_json(self, subcmd: list[str]) -> Any | None:
         rc, out = _run_pactl(["-f", "json", *subcmd])
@@ -161,8 +184,8 @@ class LinuxAudioBackend:
                 if not include_virtual and is_virt:
                     continue
                 flow = "render" if mclass == "Audio/Sink" else "capture"
-                channels = int(props.get("audio.channels") or (2 if flow == "render" else 1))
-                rate = int(props.get("audio.rate") or 48000)
+                channels = _safe_int(props.get("audio.channels"), 2 if flow == "render" else 1)
+                rate = _safe_int(props.get("audio.rate"), 48000)
                 devices.append(
                     AudioDeviceInfo(
                         id=name,
@@ -262,10 +285,18 @@ class LinuxAudioBackend:
                     )
 
         if _HAS_SD:
-            sd_devs = sd.query_devices()
+            try:
+                sd_devs = sd.query_devices()
+            except Exception as exc:
+                logger.debug("sounddevice query_devices failed: %s", exc)
+                sd_devs = []
             for d in devices:
+                cap_key = "max_output_channels" if d.data_flow == "render" else "max_input_channels"
                 for idx, sd_d in enumerate(sd_devs):
-                    if d.name.lower() in str(sd_d.get("name", "")).lower() or d.id.lower() in str(sd_d.get("name", "")).lower():
+                    if _safe_int(sd_d.get(cap_key), 0) <= 0:
+                        continue
+                    sd_name = str(sd_d.get("name", "")).lower()
+                    if d.name.lower() in sd_name or d.id.lower() in sd_name:
                         d.backend_index = idx
                         break
 
@@ -341,13 +372,12 @@ class LinuxAudioBackend:
                     pactl_denied = True
                     break
             if link_physical and role_sink and not pactl_denied:
-                for mid in self._role_loopback_modules.pop(role.value, []):
-                    _run_pactl(["unload-module", str(mid)])
+                self._unload_role_loopbacks(role.value)
                 rc_lb, out_lb = _run_pactl([
                     "load-module",
                     "module-loopback",
-                    f"source={sname}.monitor",
-                    f"sink={role_sink}",
+                    f"source={_quote_pa_val(sname + '.monitor')}",
+                    f"sink={_quote_pa_val(role_sink)}",
                     "latency_msec=20",
                 ])
                 if rc_lb == 0 and out_lb.strip().isdigit():
@@ -677,8 +707,7 @@ class LinuxAudioBackend:
         """Remove direct hardware bypass wires so live audio flows exclusively through DSP streams."""
         target_roles = set(roles) if roles is not None else (set(VIRTUAL_SINK_NAMES) | {VirtualAudioDevice.CHAT_CAPTURE.value})
         for role in target_roles:
-            for mid in self._role_loopback_modules.pop(role, []):
-                _run_pactl(["unload-module", str(mid)])
+            self._unload_role_loopbacks(role)
 
         if not shutil.which("pw-dump") or not shutil.which("pw-link"):
             return
@@ -730,13 +759,12 @@ class LinuxAudioBackend:
                 return True
 
         if shutil.which("pactl"):
-            for mid in self._role_loopback_modules.pop(role, []):
-                _run_pactl(["unload-module", str(mid)])
+            self._unload_role_loopbacks(role)
             rc_lb, out_lb = _run_pactl([
                 "load-module",
                 "module-loopback",
-                f"source={sname}.monitor",
-                f"sink={target_device_id}",
+                f"source={_quote_pa_val(sname + '.monitor')}",
+                f"sink={_quote_pa_val(target_device_id)}",
                 "latency_msec=20",
             ])
             if rc_lb == 0 and out_lb.strip().isdigit():
@@ -764,9 +792,9 @@ class LinuxAudioBackend:
             if sname not in existing:
                 desc = f"OpenSonar - {_LINUX_ROLE_LABELS.get(role.value, role.value.capitalize())}"
                 props = (
-                    f'{{ factory.name=support.null-audio-sink node.name={sname} '
-                    f'node.description="{desc}" media.class=Audio/Sink '
-                    f'object.linger=true monitor.channel-volumes=true audio.position=[FL FR] }}'
+                    f"{{ factory.name=support.null-audio-sink node.name={_quote_spa_str(sname)} "
+                    f"node.description={_quote_spa_str(desc)} media.class=Audio/Sink "
+                    f"object.linger=true monitor.channel-volumes=true audio.position=[FL FR] }}"
                 )
                 rc, _ = _run_tool("pw-cli", ["create-node", "adapter", props])
                 if rc == 0:
@@ -777,9 +805,9 @@ class LinuxAudioBackend:
 
         if VIRTUAL_MIC_SOURCE not in existing:
             props = (
-                f'{{ factory.name=support.null-audio-sink node.name={VIRTUAL_MIC_SOURCE} '
+                f"{{ factory.name=support.null-audio-sink node.name={_quote_spa_str(VIRTUAL_MIC_SOURCE)} "
                 f'node.description="OpenSonar - Microphone" media.class=Audio/Source/Virtual '
-                f'object.linger=true monitor.channel-volumes=true audio.position=[FL FR] }}'
+                f"object.linger=true monitor.channel-volumes=true audio.position=[FL FR] }}"
             )
             rc, _ = _run_tool("pw-cli", ["create-node", "adapter", props])
             if rc == 0:
@@ -836,21 +864,35 @@ class LinuxAudioBackend:
         }
 
     def set_default_endpoint(self, device_id: str, role: int = 0) -> dict[str, Any]:
+        clean_id = str(device_id or "").strip()
+        if not clean_id:
+            return {"ok": False, "deviceId": ""}
         if shutil.which("pactl"):
-            rc, _ = _run_pactl(["set-default-sink", device_id])
-            return {"ok": rc == 0, "deviceId": device_id}
-        nid = self._pw_node_id_by_name(self._pw_dump(), device_id)
+            sub = "set-default-source" if role == 1 else "set-default-sink"
+            rc, _ = _run_pactl([sub, clean_id])
+            return {"ok": rc == 0, "deviceId": clean_id}
+        nid = self._pw_node_id_by_name(self._pw_dump(), clean_id)
         if nid is not None and shutil.which("wpctl"):
             rc, _ = _run_tool("wpctl", ["set-default", str(nid)])
-            return {"ok": rc == 0, "deviceId": device_id}
-        return {"ok": False, "deviceId": device_id}
+            return {"ok": rc == 0, "deviceId": clean_id}
+        return {"ok": False, "deviceId": clean_id}
 
     def open_sound_settings(self) -> bool:
         for cmd in ("pavucontrol", "gnome-control-center sound"):
             parts = cmd.split()
             if shutil.which(parts[0]):
-                subprocess.Popen(parts)
-                return True
+                try:
+                    proc = subprocess.Popen(
+                        parts,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    threading.Thread(target=proc.wait, daemon=True).start()
+                    return True
+                except OSError as exc:
+                    logger.debug("Failed launching %s: %s", cmd, exc)
         return False
 
     @staticmethod
@@ -896,7 +938,7 @@ class LinuxAudioBackend:
                     continue
                 app_name = str(props.get("application.name") or props.get("node.name") or f"Stream {nid}")
                 bin_name = str(props.get("application.process.binary") or app_name)
-                pid = int(props.get("application.process.id") or 0)
+                pid = _safe_int(props.get("application.process.id"), 0)
                 target_nid = out_target.get(nid)
                 sink_name = ""
                 if target_nid and target_nid in nodes_by_id:
@@ -934,7 +976,7 @@ class LinuxAudioBackend:
                     continue
                 app_name = props.get("application.name") or props.get("media.name") or f"Stream {inp.get('index')}"
                 bin_name = props.get("application.process.binary") or app_name
-                pid = int(props.get("application.process.id") or 0)
+                pid = _safe_int(props.get("application.process.id"), 0)
                 sink_name = sinks.get(inp.get("sink"), "")
                 channel = rev_sink_map.get(sink_name, "unassigned")
                 vol_vals = list((inp.get("volume") or {}).values())
@@ -1197,10 +1239,13 @@ class LinuxAudioBackend:
             _run_pactl(["set-sink-mute", sname, "1" if muted else "0"])
 
     def write_pipewire_filter_chain(self, config: dict[str, Any], role: str = "game") -> Path:
-        """Write a PipeWire filter-chain biquad config matching the active Sonar EQ."""
-        conf_dir = Path.home() / ".config" / "pipewire" / "filter-chain.conf.d"
+        """Write a PipeWire filter-chain biquad config matching the active Sonar EQ & tone stages."""
+        safe_role = re.sub(r"[^a-zA-Z0-9_-]", "_", str(role or "game")) or "game"
+        xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        base_cfg = Path(xdg_cfg) if xdg_cfg else (Path.home() / ".config")
+        conf_dir = base_cfg / "pipewire" / "filter-chain.conf.d"
         conf_dir.mkdir(parents=True, exist_ok=True)
-        out_path = conf_dir / f"opensonar-{role}.conf"
+        out_path = conf_dir / f"opensonar-{safe_role}.conf"
 
         eq = config.get("parametricEQ", {})
         nodes: list[str] = []
@@ -1211,37 +1256,60 @@ class LinuxAudioBackend:
             FilterType.HIGH_SHELVING.value: "bq_highshelf",
             FilterType.LOW_PASS.value: "bq_lowpass",
             FilterType.HIGH_PASS.value: "bq_highpass",
+            FilterType.BAND_PASS_PEAK_Q.value: "bq_bandpass",
+            FilterType.BAND_PASS_PEAK_0DB.value: "bq_bandpass",
             FilterType.NOTCH.value: "bq_notch",
             FilterType.ALL_PASS.value: "bq_allpass",
         }
         prev_name = None
-        if eq.get("enabled", True) and config.get("globalEnableState", True):
-            for idx in range(1, 11):
-                flt = eq.get(f"filter{idx}")
-                if not flt or not flt.get("enabled", True):
-                    continue
-                lbl = label_map.get(flt.get("type", ""))
-                if not lbl:
-                    continue
-                nname = f"eq_band_{idx}"
-                freq = float(flt.get("frequency", 1000.0))
-                q = float(flt.get("qFactor", 0.707))
-                gain = float(flt.get("gain", 0.0))
-                nodes.append(
-                    f'                {{ type = builtin name = {nname} label = {lbl} '
-                    f'control = {{ "Freq" = {freq:.2f} "Q" = {q:.3f} "Gain" = {gain:.2f} }} }}'
-                )
-                if prev_name:
-                    links.append(f'                {{ output = "{prev_name}:Out" input = "{nname}:In" }}')
-                prev_name = nname
 
+        def _append_bq(nname: str, lbl: str, freq: float, q: float, gain: float) -> None:
+            nonlocal prev_name
+            nodes.append(
+                f'                {{ type = builtin name = {nname} label = {lbl} '
+                f'control = {{ "Freq" = {freq:.2f} "Q" = {q:.3f} "Gain" = {gain:.2f} }} }}'
+            )
+            if prev_name:
+                links.append(f'                {{ output = "{prev_name}:Out" input = "{nname}:In" }}')
+            prev_name = nname
+
+        if config.get("globalEnableState", True):
+            if eq.get("enabled", True):
+                for idx in range(1, 11):
+                    flt = eq.get(f"filter{idx}")
+                    if not flt or not flt.get("enabled", True):
+                        continue
+                    lbl = label_map.get(flt.get("type", ""))
+                    if not lbl:
+                        continue
+                    _append_bq(
+                        f"eq_band_{idx}",
+                        lbl,
+                        float(flt.get("frequency", 1000.0)),
+                        float(flt.get("qFactor", 0.707)),
+                        float(flt.get("gain", 0.0)),
+                    )
+            if safe_role != VirtualAudioDevice.CHAT_CAPTURE.value:
+                for tkey, nname, lbl, freq, q in (
+                    ("bassBoostState", "tone_bass", "bq_lowshelf", 105.0, 0.707),
+                    ("voiceClarityState", "tone_voice", "bq_peaking", 2800.0, 1.200),
+                    ("trebleBoostState", "tone_treble", "bq_highshelf", 6500.0, 0.707),
+                ):
+                    st = config.get(tkey) or {}
+                    if isinstance(st, dict) and st.get("enabled") and abs(float(st.get("value", 0.0))) > 1e-3:
+                        _append_bq(nname, lbl, freq, q, float(st["value"]))
+
+        if not nodes:
+            nodes.append("                { type = builtin name = eq_unity label = copy }")
+
+        desc_txt = _quote_spa_str(f"OpenSonar {safe_role.capitalize()} DSP")
         body = (
             "# Generated by OpenSonar\n"
             "context.modules = [\n"
             "  { name = libpipewire-module-filter-chain\n"
             "    args = {\n"
-            f'      node.description = "OpenSonar {role.capitalize()} DSP"\n'
-            f'      media.name = "OpenSonar {role.capitalize()} DSP"\n'
+            f"      node.description = {desc_txt}\n"
+            f"      media.name = {desc_txt}\n"
             "      filter.graph = {\n"
             "        nodes = [\n" + "\n".join(nodes) + "\n        ]\n"
             "        links = [\n" + "\n".join(links) + "\n        ]\n"

@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Top-level launcher for OpenSonar (source, Windows .exe, and Linux .deb)."""
 
 import sys

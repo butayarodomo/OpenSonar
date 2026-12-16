@@ -7,6 +7,7 @@ import io
 import math
 import os
 import struct
+import sys
 import tarfile
 import time
 import zlib
@@ -14,6 +15,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST_DIR = ROOT / "dist"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from opensonar import __version__
 
 SVG_ICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
   <rect width="128" height="128" rx="28" fill="#0c0f14"/>
@@ -248,7 +253,7 @@ def _ar_pack(members: list[tuple[str, bytes]], mtime: int) -> bytes:
     return bytes(buf)
 
 
-def build_deb(version: str = "0.1.0") -> Path:
+def build_deb(version: str = __version__) -> Path:
     DIST_DIR.mkdir(parents=True, exist_ok=True)
     mtime = int(time.time())
     total_payload_bytes = 0

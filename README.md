@@ -1,4 +1,4 @@
-# OpenSonar (`v0.1.0`)
+# OpenSonar (`v0.2.1`)
 
 Open-source Linux clone of **SteelSeries GG Sonar**, built from static reverse engineering with [`morluto/rea`](https://github.com/morluto/rea). Brings Sonar's spatial audio mixer, 10-band parametric EQ, 7.1 surround, Smart Volume, ChatMix dial, 418+ presets, per-channel physical audio routing, and ClearCast-style mic DSP natively to Linux.
 
@@ -16,7 +16,7 @@ Open-source Linux clone of **SteelSeries GG Sonar**, built from static reverse e
 
 ### 1. Clean Install Paket `.deb` (Debian / Ubuntu / Pop!_OS / Linux Mint / LordOS)
 
-Jika sebelumnya pernah terpasang versi lama, hapus bersih terlebih dahulu lalu install paket terbaru `v0.1.0`:
+Jika sebelumnya pernah terpasang versi lama, hapus bersih terlebih dahulu lalu install paket terbaru `v0.2.1`:
 
 ```bash
 # 1. (Opsional) Hapus bersih instalasi lama jika ada
@@ -24,10 +24,10 @@ sudo apt-get purge -y open-sonar
 
 # 2. Install versi terbaru (otomatis memasang dependensi & mengaktifkan background service)
 sudo apt-get update
-sudo apt-get install -y ./dist/open-sonar_0.1.0_all.deb
+sudo apt-get install -y ./dist/open-sonar_0.2.1_all.deb
 ```
 
-Paket `open-sonar_0.1.0_all.deb` otomatis menarik dependensi (`python3`, `python3-pyqt6`, `python3-numpy`, `pulseaudio-utils | pipewire-bin`) serta mengaktifkan autostart dan langsung menjalankan `open-sonar.service` untuk sesi user aktif.
+Paket `open-sonar_0.2.1_all.deb` otomatis menarik dependensi (`python3`, `python3-pyqt6`, `python3-numpy`, `pulseaudio-utils | pipewire-bin`) serta mengaktifkan autostart dan langsung menjalankan `open-sonar.service` untuk sesi user aktif.
 
 ### 2. Cara Menjalankan via CLI / Desktop
 - **Buka UI (atau tampilkan ulang jendela dari background)**:
@@ -42,10 +42,12 @@ Paket `open-sonar_0.1.0_all.deb` otomatis menarik dependensi (`python3`, `python
   ```bash
   open-sonar --quit
   ```
-- **Fallback UI Tkinter / Mode Headless DSP**:
+- **Fallback UI Tkinter / Mode Headless DSP / Cek Versi & Mode Sandbox**:
   ```bash
+  open-sonar --version
   open-sonar --ui tk
   open-sonar --headless
+  open-sonar --no-bridge --no-ipc
   ```
 
 ### 3. Jalankan Langsung dari Source / Build Ulang `.deb`
@@ -101,5 +103,6 @@ python3 packaging/build_linux_deb.py
 
 6. **Menjalankan Suite Unit Test**
    ```bash
+   pytest -v
    python3 -m unittest discover -s tests -v
    ```

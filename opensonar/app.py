@@ -126,35 +126,45 @@ def _start_tray_icon(on_show, on_quit) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    _set_process_name("open-sonar")
     parser = argparse.ArgumentParser(description="OpenSonar Pure Native Linux Audio Mixer & DSP")
+    parser.add_argument("--version", "-V", action="version", version=f"{__app_name__} {__version__}")
     parser.add_argument("--headless", action="store_true", help="Run background audio DSP engine without GUI window")
     parser.add_argument("--background", "--tray", action="store_true", help="Start hidden in background on boot/login")
     parser.add_argument("--quit", action="store_true", help="Quit a running background OpenSonar instance")
     parser.add_argument("--db", type=str, default=None, help="Custom SQLite database path")
+    parser.add_argument("--socket", type=str, default=None, help="Custom single-instance Unix socket path")
+    parser.add_argument("--no-ipc", action="store_true", help="Disable single-instance IPC check/server (sandbox mode)")
+    parser.add_argument("--no-bridge", action="store_true", help="Run in read-only sandbox mode without modifying OS virtual sinks")
     parser.add_argument("--ui", choices=("auto", "qt", "tk"), default="auto", help="Select desktop UI toolkit")
     args = parser.parse_args(argv)
+    _set_process_name("open-sonar")
+
+    sock_path = Path(args.socket) if args.socket else None
 
     if args.quit:
-        send_ipc_command("QUIT", timeout=0.6)
+        send_ipc_command("QUIT", sock_path=sock_path, timeout=0.6)
         return 0
 
-    if not args.headless:
-        if args.background:
-            if send_ipc_command("PING", timeout=0.35) == "PONG":
-                status = send_ipc_command("STATUS", timeout=0.35) or "GUI"
+    if not args.no_ipc:
+        if args.headless:
+            if send_ipc_command("PING", sock_path=sock_path, timeout=0.35) == "PONG":
+                logger.info("OpenSonar is already running; exiting duplicate --headless launch")
+                return 0
+        elif args.background:
+            if send_ipc_command("PING", sock_path=sock_path, timeout=0.35) == "PONG":
+                status = send_ipc_command("STATUS", sock_path=sock_path, timeout=0.35) or "GUI"
                 if status.upper() == "HEADLESS" and _ensure_display_env(wait_seconds=0.0):
-                    send_ipc_command("UPGRADE_BG", timeout=0.45)
+                    send_ipc_command("UPGRADE_BG", sock_path=sock_path, timeout=0.45)
                 logger.info("OpenSonar is already running in background (%s)", status)
                 return 0
         else:
-            if send_ipc_command("SHOW", timeout=0.45) == "OK":
+            if send_ipc_command("SHOW", sock_path=sock_path, timeout=0.45) == "OK":
                 logger.info("Raised existing OpenSonar background window")
                 return 0
 
     store = SonarStore(db_path=args.db)
-    audio = AudioManager(store)
-    autostart_bridge = store.get_bool("VIRTUAL_BRIDGE_AUTOSTART", True)
+    audio = AudioManager(store, read_only=bool(args.no_bridge))
+    autostart_bridge = (not args.no_bridge) and store.get_bool("VIRTUAL_BRIDGE_AUTOSTART", True)
     bridge_ready_all = False
     if autostart_bridge:
         st = audio.start_virtual_bridge()
@@ -189,13 +199,16 @@ def main(argv: list[str] | None = None) -> int:
             upgrade_state["quit"] = True
             headless_stop.set()
 
-        headless_ipc = SingleInstanceServer(
-            on_show=_on_headless_show,
-            on_quit=_on_headless_quit,
-            on_status=lambda: "HEADLESS",
-            on_upgrade_bg=_on_headless_upgrade_bg,
-        )
-        headless_ipc.start()
+        headless_ipc: SingleInstanceServer | None = None
+        if not args.no_ipc:
+            headless_ipc = SingleInstanceServer(
+                on_show=_on_headless_show,
+                on_quit=_on_headless_quit,
+                sock_path=sock_path,
+                on_status=lambda: "HEADLESS",
+                on_upgrade_bg=_on_headless_upgrade_bg,
+            )
+            headless_ipc.start()
 
         if autostart_bridge and not bridge_ready_all:
             def _headless_bridge_retry() -> None:
@@ -222,7 +235,8 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             upgrade_state["quit"] = True
 
-        headless_ipc.stop()
+        if headless_ipc is not None:
+            headless_ipc.stop()
         if upgrade_state["quit"] or not upgrade_state["gui"]:
             audio.shutdown()
             store.close()
@@ -251,19 +265,13 @@ def main(argv: list[str] | None = None) -> int:
 
     def _show_window() -> None:
         try:
-            if active_ui == "qt":
-                app.request_show()
-            else:
-                app.root.after(0, app.show_window)
+            app.request_show()
         except Exception:
             pass
 
     def _quit_app() -> None:
         try:
-            if active_ui == "qt":
-                app.request_quit()
-            else:
-                app.root.after(0, app.quit_app)
+            app.request_quit()
         except Exception:
             _cleanup()
 
@@ -278,18 +286,23 @@ def main(argv: list[str] | None = None) -> int:
                     return
                 chans = (st.get("channels") or {}) if isinstance(st, dict) else {}
                 if st.get("bridgeActive") and len(chans) == 5 and all(c.get("bridgeReady") for c in chans.values()):
-                    if active_ui == "qt":
-                        try:
-                            app.request_refresh()
-                        except Exception:
-                            pass
+                    try:
+                        app.request_refresh()
+                    except Exception:
+                        pass
                     return
 
         threading.Thread(target=_boot_bridge_retry, daemon=True).start()
 
-    ipc = SingleInstanceServer(on_show=_show_window, on_quit=_quit_app, on_status=lambda: "GUI")
-    if ipc.start():
-        ipc_server_holder.append(ipc)
+    if not args.no_ipc:
+        ipc = SingleInstanceServer(
+            on_show=_show_window,
+            on_quit=_quit_app,
+            sock_path=sock_path,
+            on_status=lambda: "GUI",
+        )
+        if ipc.start():
+            ipc_server_holder.append(ipc)
     if active_ui == "tk":
         _start_tray_icon(_show_window, _quit_app)
 

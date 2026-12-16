@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "open-sonar"
+version = "0.2.1"
+description = "Standalone Linux spatial audio mixer, 10-band parametric EQ, and ClearCast-style mic DSP engine"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "PyQt6>=6.4",
+]
+
+[project.scripts]
+open-sonar = "opensonar.app:main"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+filterwarnings = [
+    "error::ResourceWarning",
+]

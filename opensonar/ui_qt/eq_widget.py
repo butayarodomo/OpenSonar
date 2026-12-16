@@ -37,6 +37,7 @@ from .theme import (
     TEXT_MUTED,
     TEXT_PRIMARY,
     TEXT_SECONDARY,
+    best_text_on_gradient,
     color_alpha,
     qss_gradient,
     role_gradient_pair,
@@ -397,8 +398,8 @@ class ParametricEQWidget(QFrame):
         tl.setStyleSheet(f"color: {TEXT_MUTED};")
         self.cmb_type = ElidedComboBox(insp)
         self.cmb_type.addItems([lbl for _val, lbl in FILTER_TYPE_LABELS])
-        self.cmb_type.setMinimumWidth(108)
-        self.cmb_type.setMaximumWidth(155)
+        self.cmb_type.setMinimumWidth(138)
+        self.cmb_type.setMaximumWidth(176)
         self.cmb_type.currentTextChanged.connect(lambda _t: self._on_inspector_change())
         tbox.addWidget(tl)
         tbox.addWidget(self.cmb_type)
@@ -421,6 +422,7 @@ class ParametricEQWidget(QFrame):
     def bind_config(self, role: str, cfg_data: dict[str, Any]) -> None:
         self.role = role
         self._config = cfg_data
+        self.plot._drag_band = None
         eq = cfg_data.setdefault("parametricEQ", default_eq_dict())
         accent = ROLE_COLORS.get(role, SONAR_BLUE)
         self.sw_eq.setAccent(accent)
@@ -448,6 +450,7 @@ class ParametricEQWidget(QFrame):
         self._selected_band = max(1, min(10, int(band_idx)))
         accent = ROLE_COLORS.get(self.role, SONAR_BLUE)
         c1, c2 = role_gradient_pair(self.role, accent)
+        fg_sel = best_text_on_gradient(c1, c2)
         eq = self._config.get("parametricEQ", {})
         for idx, btn in self._band_btns.items():
             flt = eq.get(f"filter{idx}", {})
@@ -456,7 +459,7 @@ class ParametricEQWidget(QFrame):
             btn.setText(lbl)
             if idx == self._selected_band:
                 btn.setStyleSheet(
-                    f"QPushButton {{ background-color: {qss_gradient(c1, c2)}; color: #090D16; border: none; "
+                    f"QPushButton {{ background-color: {qss_gradient(c1, c2)}; color: {fg_sel}; border: none; "
                     f"border-radius: 5px; font-size: 11px; font-weight: 700; }}"
                 )
             else:
